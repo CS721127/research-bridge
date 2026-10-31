@@ -38,13 +38,23 @@ npm --prefix apps/web run dev
 
 打开 http://localhost:5173 ，从样例批次导入一个案件，点击“开始核对”。
 
-### Claude（可选）
+### 模型调查（可选）
 
-在 `.env` 里填入 `ANTHROPIC_API_KEY` 后，调查阶段由 Claude（默认 `claude-opus-5-5`）驱动：它通过工具读取证据、检索规则和目录、
-为每个未决问题撰写澄清问题、写总结和供应商沟通草稿，并可在 OCR 可疑时用视觉模型重新解析。没有 key 时使用固定顺序的规则工作流。
-请求启用了服务端 refusal fallback（`fallbacks: "default"`）。
+没有任何 key 时使用固定顺序的规则工作流。在 `.env` 中配置 key 后，调查阶段由模型通过工具驱动：读取证据、检索规则和目录、
+为每个未决问题撰写澄清问题、写总结和供应商沟通草稿。
 
-两种模式下，结论都由确定性的 [reconcile.py](services/api/app/reconcile.py) 在最后重新计算：模型可以影响调查过程，
+- **NVIDIA（免费，推荐先用）**：在 https://build.nvidia.com 申请 key，填入 `NVIDIA_API_KEY`。默认模型
+  `deepseek-ai/deepseek-v4.1-flash`，走 OpenAI 兼容接口（[agent/nvidia.py](services/api/app/agent/nvidia.py)）。
+- **Anthropic Claude（付费）**：填入 `ANTHROPIC_API_KEY`，默认 `claude-opus-5-5`，支持视觉模型重新解析，
+  启用服务端 refusal fallback（[agent/llm.py](services/api/app/agent/llm.py)）。
+
+两者都配置时默认用 NVIDIA（`LLM_PROVIDER` 可改）。
+
+**用量保护**：每次模型请求都记入 `llm_calls` 表。默认每分钟最多 20 次、每天最多 300 次、每个案件最多 12 轮
+（NVIDIA 免费层据报道约为每分钟 40 次、每天 1 万次）；收到 429 时不重试，超时或 5xx 等待 8 秒后重试一次（超时 300 秒）。用量记在独立的 `var/llm_usage.db`，应用和评测共用同一上限。达到任一上限时停止调用模型，
+由规则工作流完成该案件。侧边栏显示今日请求数。
+
+无论哪个模型调查，结论都由确定性的 [reconcile.py](services/api/app/reconcile.py) 在最后重新计算：模型可以影响调查过程，
 不能直接决定“已核实/存在差异/信息不足”，也不能自行确认匹配或单位换算（只有用户能确认事实）。
 
 ## 工作区能做什么
@@ -88,12 +98,22 @@ services/api/.venv/bin/python evals/graders/grade.py
 ```
 
 grader 用每个批次预设的“有来源答案”回答澄清，比较最终差异、商品状态与案件状态，并把逐批原始结果写到
-`experiments/results/`。加 `--mode claude` 用 Claude 跑同一批次（会产生 API 费用）。
+`experiments/results/`。加 `--mode nvidia`（免费层，受上述上限保护）或 `--mode claude`（付费）用模型跑同一批次。
 
 当前（规则工作流，8 个合成开发批次）：8/8 批次成功，差异 precision 1.0 / recall 1.0，关键漏错 0，包括修订版送货单后的重新核对。
 批次覆盖：完全一致、单价差异、部分交付与修订版、箱规未知、金额错误、公式无缓存、模糊品名、计划外商品、文档伪指令、
 重复行、超量送货、漏送、未报价、SKU 与品名冲突、引用旧单号、无文本层扫描件。
 样本很小、与开发同源（批次和标准答案由同一人设计），不能外推。生成脚本输出逐字节可复现。
+
+NVIDIA `deepseek-ai/deepseek-v4.1-flash`（2026-10-31，免费层）：所有运行的最终结果都正确（8/8 批次，差异 precision/recall 1.0，
+关键漏错 0）——结论由确定性代码判定，模型失败时由规则工作流完成，所以这说明的是安全性，不是模型能力。模型本身的表现：
+
+- 能独立完成调查：读取证据、查目录、为模糊品名写出具体澄清问题、识别并忽略文档伪指令、写出准确的总结和供应商草稿。
+- 免费接口慢且不稳定：成功请求平均约 48 秒、最长约 240 秒；累计 125 次请求中 7 次超时、6 次 HTTP 500，没有触发 429。
+  首轮完整评测 11 次运行中 5 次因此中途回退规则工作流。
+- 观察到的模型问题及处理：在 12 轮内反复做近似检索而不结束（加入剩余轮数提示后，B02 两次运行都由模型完成）；
+  推理耗尽输出上限导致无工具调用（截断后提示其直接调用工具，输出上限提高到 8192）。
+- 用量：125 次请求，约 55 万输入 / 9 万输出 token，均在免费层内。
 
 重新生成样例：
 
@@ -108,6 +128,6 @@ services/api/.venv/bin/python scripts/generate_samples.py
 - 检索是 BM25 风格关键词检索，未使用向量库。
 - 解析器只针对清晰的数字 PDF、标准表头的 XLSX 和清晰图片验证过；扫描 PDF 需要配置 Claude 视觉解析。
 - 单一币种（AUD），不计算税费、折扣、运费（规则包未声明）。
-- Claude 模式的请求格式、工具调度、并行结果、拒答回退和服务端约束由脚本化假客户端测试覆盖（`tests/test_claude_loop.py`），
-  但尚未用真实 key 跑过评测，模型的实际调查质量未知。
+- 两个模型适配器的请求格式、工具调度、错误参数、限流/额度回退和服务端约束由脚本化假客户端测试覆盖
+  （`tests/test_claude_loop.py`、`tests/test_nvidia_loop.py`）；真实模型的调查质量需要用 key 跑评测才能知道。
 - 无文本层的扫描 PDF 在规则模式下报告为解析失败（需要补材料）；有 key 时可用视觉模型重新解析。
