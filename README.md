@@ -157,6 +157,16 @@ NVIDIA `deepseek-ai/deepseek-v4.1-flash`（2026-10-31，免费层）：所有运
   推理耗尽输出上限导致无工具调用（截断后提示其直接调用工具，输出上限提高到 8192）。
 - 用量：125 次请求，约 55 万输入 / 9 万输出 token，均在免费层内。
 
+### 评测集 v1 与消融实验
+
+40 个合成批次、4 个供应商/版式族，按族划分 dev 20 / val 8 / test 12（test 族在开发中未出现）。
+B0 单次模型 4/36、B1 加目录与规则 9/36（另有 3 次关键漏错）、B2 固定工作流 12/12、B3 自适应 Agent 12/12（test，澄清前）。
+完整报告、方法与局限见 [docs/experiments/ablation-v1.md](docs/experiments/ablation-v1.md)。
+
+```bash
+services/api/.venv/bin/python evals/graders/grade.py --set v1 --split dev
+```
+
 重新生成样例：
 
 ```bash
