@@ -1,0 +1,21 @@
+# runtime state (database, stored uploads, exports)
+var/
+
+# secrets
+.env
+.env.local
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# node
+node_modules/
+dist/
+
+# local experiment runs (commit a curated copy when publishing results)
+experiments/results/
+
+.DS_Store
