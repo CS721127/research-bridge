@@ -3,8 +3,9 @@
 基于证据的多文档业务处理 Agent。首个场景：报价单（PDF）、采购单（XLSX）和送货单（图片）之间的采购核对。
 完整立项计划见 [docs/plan.md](docs/plan.md)。
 
-**当前状态：v0.1 集成演示（本地运行）。** 一条完整流程可以重跑：导入材料 → 解析并保留来源 → 调查 → 人工澄清 →
-重新核对 → 批准指定版本 → 导出并验证。以下指标只来自 8 个合成开发批次，不是测试集结果。
+**当前状态：v0.2 进行中（本地运行）。** 一条完整流程可以重跑：导入材料 → 解析并保留来源 → 调查 → 人工澄清 →
+重新核对 → 批准指定版本 → 导出并验证。v0.2 已加入登录与组织隔离、数据库任务队列与独立 worker、
+数据库迁移和 PostgreSQL 支持。以下指标只来自 8 个合成开发批次，不是测试集结果。
 
 ## 快速开始
 
@@ -36,7 +37,37 @@ services/api/.venv/bin/uvicorn app.main:app --app-dir services/api --host 127.0.
 npm --prefix apps/web run dev
 ```
 
-打开 http://localhost:5173 ，从样例批次导入一个案件，点击“开始核对”。
+打开 http://localhost:5173 ，注册一个账号（会同时创建你的组织），从样例批次导入一个案件，点击“开始核对”。
+首次启动会自动执行数据库迁移。
+
+### 账号与组织
+
+- 注册时创建新组织并成为管理员；组织之间的案件、材料、证据、导出和已确认事实互不可见（跨组织访问一律返回 404）。
+- 密码用 scrypt 加盐哈希；登录会话的令牌只以哈希形式存库，通过 httpOnly cookie 传递。
+- 账号建好后可在 `.env` 中设 `ALLOW_REGISTRATION=false`，之后用命令行建号（在 `services/api` 下运行，会提示输入密码）：
+
+```bash
+.venv/bin/python -m app.cli create-user someone@example.com
+```
+
+### PostgreSQL 与独立 worker（可选）
+
+默认使用 SQLite，核对任务由 API 进程内的 worker 线程执行。需要更接近部署的形态时：
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+在 `.env` 中设置 `DATABASE_URL=postgresql+psycopg://recordbridge:recordbridge-dev@localhost:5433/recordbridge`
+和 `JOB_RUNNER=worker`，再单独启动一个或多个 worker（在 `services/api` 下运行）：
+
+```bash
+.venv/bin/python -m app.worker
+```
+
+任务存于 `jobs` 表，用条件更新认领，同一任务只会被一个 worker 执行；运行中每 5 秒心跳。worker 崩溃后，
+心跳超时（默认 90 秒）的任务会自动重新排队，从最后的检查点继续（已解析的材料不重解析、不重复建记录）；
+连续失败 3 次则标记失败。表结构由 Alembic 迁移管理（`services/api/migrations/`）。
 
 ### 模型调查（可选）
 
@@ -68,7 +99,7 @@ npm --prefix apps/web run dev
 - **版本与批准**：每次输入变化生成新的结果版本并显示变化项；批准绑定输入哈希，材料或事实变化后旧批准自动失效。
   有未解决项时必须显式勾选“保留为未解决项”才能批准。
 - **导出**：CSV / XLSX / JSON（含证据索引、批准信息与保留问题），幂等键防重复，写入后回读验证 13 项一致性。
-- **轨迹与恢复**：每次工具调用、模型轮次、状态转换都有记录；服务重启后中断的运行可从检查点恢复（已解析材料不重解析、不重复建记录）。
+- **轨迹与恢复**：每次工具调用、模型轮次、状态转换都有记录；worker 或服务中断后任务自动重新排队，从检查点继续（已解析材料不重解析、不重复建记录）。
 
 ## 目录
 
@@ -80,6 +111,11 @@ services/api/app/      FastAPI 服务
   services.py          案件、版本、事实、结果版本、澄清、批准
   agent/               tools.py（工具与服务端约束）, runner.py（编排/规则工作流）, llm.py（Claude 循环与视觉解析）
   exporter.py          导出与 verify_delivery
+  auth.py              账号、密码哈希、登录会话
+  jobs.py, worker.py   数据库任务队列与独立 worker
+  cli.py               管理命令（建号、列出用户）
+services/api/migrations/  Alembic 数据库迁移
+deploy/                本地 PostgreSQL（docker compose）
 packages/rules/        采购规则包（版本化）
 data/catalog/          供应商商品目录
 data/sample_batches/   Agent 可见的样例材料（由 scripts/generate_samples.py 生成）
@@ -91,6 +127,12 @@ evals/graders/         独立 grader
 
 ```bash
 services/api/.venv/bin/python -m pytest services/api/tests -q
+```
+
+同一套测试也可以在 PostgreSQL 上跑（会清空该库的 schema，只用测试库）：
+
+```bash
+TEST_DATABASE_URL=postgresql+psycopg://recordbridge:recordbridge-dev@localhost:5433/recordbridge_test services/api/.venv/bin/python -m pytest services/api/tests -q
 ```
 
 ```bash
@@ -121,13 +163,12 @@ NVIDIA `deepseek-ai/deepseek-v4.1-flash`（2026-10-31，免费层）：所有运
 services/api/.venv/bin/python scripts/generate_samples.py
 ```
 
-## v0.1 的限制
+## 当前限制
 
-- 单组织、无登录；`organizations` 表和事实过滤已就位，多用户隔离属于 v0.2。
-- SQLite + 进程内后台线程；接口按 SQLAlchemy 写，可换 PostgreSQL，独立 worker/队列尚未实现。
-- 检索是 BM25 风格关键词检索，未使用向量库。
-- 解析器只针对清晰的数字 PDF、标准表头的 XLSX 和清晰图片验证过；扫描 PDF 需要配置 Claude 视觉解析。
+- 组织内没有更细的角色权限（管理员和成员权限相同），没有邀请成员的界面（可用命令行在已有组织里建号）。
+- 检索是 BM25 风格关键词检索，未使用向量库（PostgreSQL 镜像已带 pgvector，尚未使用）。
+- 解析器只针对清晰的数字 PDF、扫描件、标准表头的 XLSX 和清晰图片验证过；表头不标准或多页表格的布局尚未覆盖。
 - 单一币种（AUD），不计算税费、折扣、运费（规则包未声明）。
 - 两个模型适配器的请求格式、工具调度、错误参数、限流/额度回退和服务端约束由脚本化假客户端测试覆盖
-  （`tests/test_claude_loop.py`、`tests/test_nvidia_loop.py`）；真实模型的调查质量需要用 key 跑评测才能知道。
-- 无文本层的扫描 PDF 在规则模式下报告为解析失败（需要补材料）；有 key 时可用视觉模型重新解析。
+  （`tests/test_claude_loop.py`、`tests/test_nvidia_loop.py`）；Claude 尚未用真实 key 跑过评测。
+- 多个 API 进程同时为同一案件发起运行时，"同一案件只有一个运行"的检查只在单个 API 进程内可靠。
