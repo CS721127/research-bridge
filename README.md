@@ -1,4 +1,21 @@
-# RecordBridge
+# ResearchBridge（原 RecordBridge）
+
+**项目正在转型**：从采购业务多文档核对，转为面向个人科研的**研究证据与可复现性核验**。
+目标是把分散的科研文件连接成“研究主张 → 实验配置 → 实际运行 → 输出指标 → 原始证据”的可追溯链，并用工具检查它是否成立。
+
+- 迁移审查与方案：[MIGRATION_AUDIT.md](MIGRATION_AUDIT.md)
+- 当前可用：Phase 1 命令行工具 [researchbridge/](researchbridge/README.md)（只读、确定性、本地运行）
+- 研发记录：[docs/researchbridge/DEVLOG.md](docs/researchbridge/DEVLOG.md)
+
+```bash
+services/api/.venv/bin/python -m researchbridge check <你的实验目录>
+```
+
+以下是转型前 RecordBridge（采购核对）的说明，代码保持原样、测试照常可跑，快照标签 `recordbridge-v0.2`。
+
+---
+
+## RecordBridge（转型前）
 
 基于证据的多文档业务处理 Agent。首个场景：报价单（PDF）、采购单（XLSX）和送货单（图片）之间的采购核对。
 完整立项计划见 [docs/plan.md](docs/plan.md)。

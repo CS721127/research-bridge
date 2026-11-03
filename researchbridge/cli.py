@@ -1,0 +1,169 @@
+"""Command line entry point.
+
+  python -m researchbridge scan   PROJECT
+  python -m researchbridge check  PROJECT [--report FILE ...] [--claims claims.json]
+  python -m researchbridge review PROJECT
+  python -m researchbridge decide PROJECT (--claim CID --run RUN | --ack FID) --note TEXT
+  python -m researchbridge verify-report PROJECT
+
+The project directory is only read. Reports, decisions and the audit log live in the state directory
+($RESEARCHBRIDGE_HOME, default <repo>/var/researchbridge/<project>-<hash>/).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from . import report as rpt
+from .claims import extract
+from .ingest import ingest
+from .model import STATUS_ZH
+from .resolve import discover_runs
+from .verify import run_checks
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+def state_dir(project: Path) -> Path:
+    base = Path(os.environ.get("RESEARCHBRIDGE_HOME", REPO / "var" / "researchbridge"))
+    tag = hashlib.sha1(str(project.resolve()).encode()).hexdigest()[:8]
+    return base / f"{project.resolve().name}-{tag}"
+
+
+def load_decisions(state: Path) -> dict[str, Any]:
+    p = state / "decisions.json"
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+
+
+def default_reports(files: dict) -> list[str]:
+    return sorted(rel for rel, p in files.items() if p.artifact.kind == "markdown" and "/" not in rel)
+
+
+def analyse(project: Path, reports: list[str] | None, claims_file: Path | None, decisions: dict[str, Any]):
+    files = ingest(project)
+    runs = discover_runs(files)
+    reports = reports or default_reports(files)
+    missing = [r for r in reports if r not in files]
+    if missing:
+        raise SystemExit(f"找不到报告文件：{missing}")
+    claims, unextracted = extract(files, reports, claims_file)
+    checker = run_checks(files, runs, claims, decisions)
+    rep = rpt.build(project, files, runs, claims, unextracted, checker.findings, checker.tools, decisions, reports)
+    return files, claims, rep
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    files = ingest(args.project)
+    runs = discover_runs(files)
+    by = Counter(p.artifact.parse_status for p in files.values())
+    kinds = Counter(p.artifact.kind for p in files.values())
+    print(f"{len(files)} 个文件：" + "，".join(f"{k} {v}" for k, v in sorted(by.items())))
+    print("类型：" + "，".join(f"{k} {v}" for k, v in kinds.most_common()))
+    for p in files.values():
+        if p.artifact.parse_status == "failed" or p.artifact.error:
+            print(f"  解析问题 {p.artifact.path}: {p.artifact.error}")
+    print(f"{len(runs)} 个运行：")
+    for r in sorted(runs.values(), key=lambda r: r.id):
+        a = r.attrs
+        print(f"  {r.kind:5} {r.id:28} fraction={a.get('fraction')} epoch={a.get('epoch')} "
+              f"{'完整' if r.complete else ('部分指标' if r.metrics else '')} {'；'.join(r.notes)[:80]}")
+    print("报告候选：" + ", ".join(default_reports(files)))
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    state = state_dir(args.project)
+    decisions = load_decisions(state)
+    _, _, rep = analyse(args.project, args.report, args.claims, decisions)
+    out = Path(args.out) if args.out else state
+    j, m = rpt.write(rep, out)
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "runs.jsonl").open("a", encoding="utf-8") as f:  # audit log: when, what, with which inputs
+        f.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "command": "check",
+                            "project": str(args.project.resolve()), "reports": rep["reports"],
+                            "input_fingerprint": rep["input_fingerprint"], "summary": rep["summary"],
+                            "output": str(j)}, ensure_ascii=False) + "\n")
+    s = rep["summary"]
+    print("，".join(f"{STATUS_ZH[k]} {v}" for k, v in s.items()) + f"；需要确认 {len(rep['needs_review'])} 项")
+    print(f"报告：{m}\n数据：{j}")
+    return 0
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    j = state_dir(args.project) / "report.json"
+    if not j.exists():
+        raise SystemExit("还没有报告，请先运行 check")
+    rep = json.loads(j.read_text(encoding="utf-8"))
+    pending = [f for f in rep["findings"] if f["needs_review"] and f["id"] not in rep["decisions"].get("ack", {})]
+    if not pending:
+        print("没有待确认的事项")
+    for f in pending:
+        print(f"{f['id']} [{f['check']}] " + " / ".join(f["facts"]))
+        print(f"    建议：{f['action']}")
+    print("\n裁定方式：decide PROJECT --claim CID --run RUN_ID --note ...（指定主张对应的运行）"
+          "\n          decide PROJECT --ack FID --note ...（确认已知情况）")
+    return 0
+
+
+def cmd_decide(args: argparse.Namespace) -> int:
+    state = state_dir(args.project)
+    state.mkdir(parents=True, exist_ok=True)
+    decisions = load_decisions(state)
+    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if args.claim and args.run:
+        decisions.setdefault("claim_run", {})[args.claim] = args.run
+        decisions.setdefault("log", []).append({"at": at, "claim": args.claim, "run": args.run, "note": args.note})
+    elif args.ack:
+        decisions.setdefault("ack", {})[args.ack] = {"note": args.note}
+        decisions.setdefault("log", []).append({"at": at, "ack": args.ack, "note": args.note})
+    else:
+        raise SystemExit("需要 --claim 和 --run，或 --ack")
+    (state / "decisions.json").write_text(json.dumps(decisions, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print("已记录。重新运行 check 让裁定生效。")
+    return 0
+
+
+def cmd_verify_report(args: argparse.Namespace) -> int:
+    state = state_dir(args.project)
+    j = state / "report.json"
+    if not j.exists():
+        raise SystemExit("还没有报告，请先运行 check")
+    saved = json.loads(j.read_text(encoding="utf-8"))
+    files, claims, _ = analyse(args.project, saved["reports"], None, load_decisions(state))
+    problems = rpt.verify_report(j, rpt.fingerprint(files, claims, load_decisions(state)))
+    print("报告与当前输入一致" if not problems else "\n".join(problems))
+    return 1 if problems else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="researchbridge", description="研究证据与可复现性核验（只读）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("scan", "check", "review", "decide", "verify-report"):
+        p = sub.add_parser(name)
+        p.add_argument("project", type=Path)
+        if name == "check":
+            p.add_argument("--report", nargs="*", help="要核验的报告（相对项目根目录）；默认根目录下的 .md")
+            p.add_argument("--claims", type=Path, help="补充主张的 JSON 文件")
+            p.add_argument("--out", help="报告输出目录（默认状态目录）")
+        if name == "decide":
+            p.add_argument("--claim")
+            p.add_argument("--run")
+            p.add_argument("--ack")
+            p.add_argument("--note", default="")
+    args = ap.parse_args(argv)
+    if not args.project.is_dir():
+        raise SystemExit(f"不是目录：{args.project}")
+    return {"scan": cmd_scan, "check": cmd_check, "review": cmd_review, "decide": cmd_decide,
+            "verify-report": cmd_verify_report}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

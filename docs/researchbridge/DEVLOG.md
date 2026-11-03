@@ -1,0 +1,57 @@
+# ResearchBridge 研发记录
+
+## 2026-11-03 · Phase 0 审查与 Phase 1 最小纵向切片
+
+### 做了什么
+
+- Phase 0：审查 RecordBridge 全部模块，输出 `MIGRATION_AUDIT.md`（reuse / adapt / replace / defer）。
+  打本地标签 `recordbridge-v0.2` 作为快照；旧代码（`services/api`、`apps/web`）保持不动。
+- Phase 1：新建 `researchbridge/` 包，实现一条“报告主张 → 运行 → 证据 → 发现 → 报告”的确定性链路，
+  命令行入口 `python -m researchbridge`。不调用任何外部模型；研究目录只读。
+- 从旧代码沿用的思路（重写而非 import）：内容哈希、确定性判定、未知不等于通过、结论必须带证据、
+  输入指纹绑定结果、人工裁定记录、报告回读验证、工具执行轨迹。
+
+### 实际执行的命令与结果
+
+```bash
+services/api/.venv/bin/python -m pytest researchbridge/tests -q   # 14 passed
+services/api/.venv/bin/python -m researchbridge check ~/Documents/tmp/9444/epoch_search_without_weights/epoch_search
+```
+
+真实目录（NCBI Disease / Qwen3 五轮实验，不含权重的打包版）：356 个文件，19 个运行（15 个评估、4 个训练），
+从 `README.md`、`最终汇总.md`、`逐轮验证报告.md` 抽取 145 条主张，生成 150 条发现：
+已验证 147、证据不足 3、存在冲突 0、尚未检查 0；同样输入重复运行，报告逐字节相同。
+
+值得记录的发现（均来自工具结果，见 `var/researchbridge/epoch_search-*/report.md`）：
+
+1. 报告中的 P/R/F1、TP/FP/FN、JSON 失败数与对应评估目录的 `metrics.json` 一致，且可由 `predictions.jsonl`
+   的逐篇计数重算得到；三个比例的最佳轮次按记录的规则（最高 F1、同分取较早）重新选择后与报告一致。
+   这说明报告与开发集评估记录一致，**不代表结果已被复现**，也不涉及 test。
+2. README 第 7 行写“每轮权重及优化器在 checkpoint 目录”，本目录 15 个 checkpoint 都没有权重和优化器文件
+   （本目录是 without_weights 打包版）。最终汇总第 13 行“模型检查点均保留”同理只能部分支持。记为证据不足。
+3. 10 个评估运行的 `config.json` 中 `fraction=0.1` 与 `training_fraction`（0.25/0.5）不同；目录名与
+   `training_fraction` 一致，因此按后者判断。字段含义需要确认（报告中列为“需要你确认”）。
+4. `status.json`、`best_models.json`、`all_epoch_results.json` 里的运行路径是另一台 Windows 机器的绝对路径，
+   工具按目录名对应；逐项数值与原始运行完全一致，引用的 checkpoint 步数与轮次对应。
+
+### 开发中发现并修正的问题
+
+- 抽取：README 中“停止并保留证据”被误识别为“文件保留”主张；真正的位置声明（“每轮权重及优化器：路径”）
+  一开始没有抽到。增加“项目：路径模式”规则，并排除“保留证据”。
+- 判定过宽：checkpoint 目录存在就判为“检查点已保留”。改为同时要求权重文件存在。
+- Windows 路径识别的正则多写了一个反斜杠，导致从未触发；由测试发现并修复。
+
+### 尚未实现 / 已知限制
+
+- 主张抽取只覆盖表格和少量固定句式；其他陈述不会被检查（报告中会列为“尚未检查”）。
+- 运行身份识别依赖目录命名（`train_050`、`eval_050_epoch_5`）和 `config.json` 字段；其他项目结构需要新规则或 `claims.json`。
+- 不支持图像证据、论文 PDF 结构解析、OCR（Phase 3）；不运行任何脚本，“重算”只基于已保存的逐篇计数。
+- 只看单个目录：本目录外单独保存的权重（如同级的 `qwen_*pct_epoch_*`）不会被发现，除非扫描上一级目录。
+- 状态存储用 JSON 文件，没有 SQLite 索引；没有 Web 界面。
+
+### 下一步（最小任务）
+
+1. 扫描上一级目录 `~/Documents/tmp/9444`，让“权重已单独保存”的主张能被核实。
+2. 用户确认 `fraction` 字段含义后，用 `decide --ack` 记录。
+3. 在 Regional Style Transfer 项目上试运行 `scan`，记录哪些结构无法识别，作为规则扩展的依据。
+4. Phase 2 前，建立人工标注的小型案例集（字段抽取、匹配、冲突 P/R、错误肯定率），作为 Agent 对照的基线。
