@@ -7,6 +7,7 @@ instead of silently ignoring it. Generic prose is never turned into a "result" c
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from decimal import Decimal, InvalidOperation
@@ -60,13 +61,23 @@ def _column_role(header: str) -> str | None:
     return None
 
 
+def claim_key(c: Claim) -> str:
+    """Content-derived key: same file, same statement, same kind/metric/context -> same key, wherever it moves."""
+    basis = json.dumps([c.kind, c.locator.path, re.sub(r"\s+", " ", c.text), c.metric,
+                        sorted((k, str(v)) for k, v in c.context.items())], ensure_ascii=False)
+    return "c-" + hashlib.sha1(basis.encode()).hexdigest()[:10]
+
+
 class Extractor:
     def __init__(self) -> None:
         self.claims: list[Claim] = []
         self.unextracted: list[Locator] = []
 
     def add(self, kind: str, text: str, loc: Locator, **kw: Any) -> None:
-        self.claims.append(Claim(id=f"C{len(self.claims) + 1:03d}", kind=kind, text=text.strip(), locator=loc, **kw))
+        c = Claim(id=f"C{len(self.claims) + 1:03d}", kind=kind, text=text.strip(), locator=loc, **kw)
+        c.key = claim_key(c)
+        self.claims.append(c)
+
 
     # ------------------------------------------------------------- tables
     def tables(self, path: str, lines: list[str]) -> set[int]:

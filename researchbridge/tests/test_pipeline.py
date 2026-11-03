@@ -84,9 +84,9 @@ def test_ambiguous_run_needs_review_then_decision_resolves_it(project):
     claims, ch, _ = analyse(project)
     (f,) = by_claim(ch, claims, metric="f1")
     assert f.status == INSUFFICIENT and f.needs_review and "多个候选" in " ".join(f.facts)
-    cid = f.claim_id
-    claims, ch, _ = analyse(project, decisions={"claim_run": {cid: "rerun/eval_050_epoch_2"}})
-    (f,) = [x for x in ch.findings if x.claim_id == cid]
+    claim = next(c for c in claims if c.id == f.claim_id)
+    claims, ch, _ = analyse(project, decisions={"claim_run": {claim.key: "rerun/eval_050_epoch_2"}})
+    (f,) = [x for x in ch.findings if x.claim_id == claim.id]
     assert f.status == VERIFIED and f.evidence[1].locator.path == "rerun/eval_050_epoch_2/metrics.json"
 
 
@@ -195,5 +195,39 @@ def test_decide_records_an_approval_used_by_the_next_check(project, tmp_path, mo
     cli.main(["check", str(project)])
     rep = json.loads((cli.state_dir(project) / "report.json").read_text())
     f = next(x for x in rep["findings"] if x["claim_id"] == cid and x["check"] == "metric_value")
-    assert f["status"] == VERIFIED and rep["decisions"]["claim_run"][cid] == "eval_050_epoch_2"
+    key = next(c["key"] for c in rep["claims"] if c["id"] == cid)
+    assert f["status"] == VERIFIED and rep["decisions"]["claim_run"][key] == "eval_050_epoch_2"
     assert "人工裁定" in (cli.state_dir(project) / "report.md").read_text()
+
+
+def test_decisions_survive_report_edits_and_status_override_is_visible(project, tmp_path, monkeypatch):
+    """Decisions follow the content, not the position: adding a line above must not move them."""
+    monkeypatch.setenv("RESEARCHBRIDGE_HOME", str(tmp_path / "state"))
+    add_eval(project, 50, 2, (48, 12, 12), name="rerun/eval_050_epoch_2")
+    write_report(project, table([row(50, 2, (48, 12, 12))]))
+    cli.main(["check", str(project)])
+    rep = json.loads((cli.state_dir(project) / "report.json").read_text())
+    target = next(f for f in rep["findings"] if f["needs_review"])
+    cli.main(["decide", str(project), "--claim", target["claim_id"], "--run", "eval_050_epoch_2", "--note", "原始"])
+    # Prepend a new table row: every positional id shifts, the decision must still apply to the same claim.
+    write_report(project, table([row(10, 1, (30, 20, 25)), row(50, 2, (48, 12, 12))]))
+    cli.main(["check", str(project)])
+    rep = json.loads((cli.state_dir(project) / "report.json").read_text())
+    f50 = [f for f in rep["findings"] if f["check"] == "metric_value"
+           and next(c for c in rep["claims"] if c["id"] == f["claim_id"])["context"].get("fraction") == 0.5]
+    assert f50 and {f["status"] for f in f50} == {VERIFIED}
+
+    # A human status override is recorded on the finding and in the report, not applied silently.
+    from researchbridge.tests.fixtures import _w as w
+    w(project / "eval_010_epoch_1" / "config.json", {**json.loads((project / "eval_010_epoch_1" / "config.json").read_text()),
+                                                     "fraction": 0.3})
+    cli.main(["check", str(project)])
+    rep = json.loads((cli.state_dir(project) / "report.json").read_text())
+    amb = next(f for f in rep["findings"] if f["check"] == "field_ambiguity")
+    cli.main(["decide", str(project), "--ack", amb["id"], "--status", "verified", "--note", "默认参数残留"])
+    cli.main(["check", str(project)])
+    rep = json.loads((cli.state_dir(project) / "report.json").read_text())
+    amb = next(f for f in rep["findings"] if f["check"] == "field_ambiguity")
+    assert amb["status"] == VERIFIED and not amb["needs_review"] and amb["decided"]["note"] == "默认参数残留"
+    assert any("由“证据不足”改为“已验证”（依据人工裁定）" in x for x in amb["facts"])
+    assert "状态定为已验证" in (cli.state_dir(project) / "report.md").read_text()

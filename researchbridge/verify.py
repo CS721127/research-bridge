@@ -19,8 +19,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from .ingest import Parsed
-from .model import (CONFLICTING, INSUFFICIENT, NOT_CHECKED, VERIFIED, Claim, Evidence, Finding, Locator, Run,
-                    ToolExecution)
+from .model import (CONFLICTING, INSUFFICIENT, NOT_CHECKED, STATUS_ZH, VERIFIED, Claim, Evidence, Finding, Locator,
+                    Run, ToolExecution)
 from .resolve import basename
 
 COMPARABLE_KEYS = ("model", "revision", "script_sha256", "protocol", "seed", "inference_precision", "generation_settings")
@@ -46,6 +46,7 @@ class Checker:
         self.tools: list[ToolExecution] = []
         self.excluded: set[float] = set()
         self._field_notes: dict[str, list[str]] = {}
+        self._subject = ""  # what the current project-level check is about (part of the finding's stable key)
         self.plan = self._find_plan()
 
     # ------------------------------------------------------------ helpers
@@ -61,11 +62,22 @@ class Checker:
 
     def add(self, claim: Claim | None, check: str, status: str, facts: list[str], inference: str = "",
             action: str = "", evidence: list[Evidence] | None = None, severity: str | None = None,
-            needs_review: bool = False) -> Finding:
-        sev = severity or {CONFLICTING: "error", INSUFFICIENT: "warning"}.get(status, "info")
+            needs_review: bool = False, subject: str = "") -> Finding:
+        subject = subject or self._subject
+        key = f"{check}:{claim.key}" if claim else f"{check}:{subject or (facts[0] if facts else '')}"
+        decided = self.decisions.get("ack", {}).get(key)
+        if decided:
+            # A human decision is shown, never applied silently: the original status stays in the record.
+            facts = facts + [f"人工裁定（{decided.get('at', '')}）：{decided.get('note', '')}"]
+            if decided.get("status") and decided["status"] != status:
+                facts.append(f"状态由“{STATUS_ZH[status]}”改为“{STATUS_ZH[decided['status']]}”（依据人工裁定）")
+                status = decided["status"]
+            inference = (inference + " " if inference else "") + "此项已由人工裁定处理（见上）。"
+            needs_review = False
+        sev = severity if severity and not decided else {CONFLICTING: "error", INSUFFICIENT: "warning"}.get(status, "info")
         f = Finding(id=f"F{len(self.findings) + 1:03d}", claim_id=claim.id if claim else None, check=check,
                     status=status, facts=facts, inference=inference, action=action, evidence=evidence or [],
-                    severity=sev, needs_review=needs_review)
+                    severity=sev, needs_review=needs_review, key=key, decided=decided)
         self.findings.append(f)
         return f
 
@@ -139,7 +151,7 @@ class Checker:
         return out
 
     def resolve_run(self, claim: Claim, candidates: list[Run]) -> tuple[Run | None, str | None]:
-        chosen = self.decisions.get("claim_run", {}).get(claim.id)
+        chosen = self.decisions.get("claim_run", {}).get(claim.key)
         if chosen:
             run = next((r for r in candidates if r.id == chosen), None)
             return (run, None) if run else (None, f"人工指定的运行 {chosen} 不在候选中")
@@ -527,6 +539,7 @@ class Checker:
                 self._field_notes.setdefault("评估配置中 fraction 与 training_fraction 取值不同", []).append(
                     f"{r.id}（{amb[0].split('；')[0].replace('config.json 中 ', '')}）")
         for note, ids in sorted(self._field_notes.items()):
+            self._subject = note
             self.add(None, "field_ambiguity", INSUFFICIENT,
                      [f"{note}：共 {len(ids)} 个评估运行，例如 {ids[0]}",
                       "目录名与 training_fraction 一致，因此本报告按 training_fraction 判断训练比例"],
@@ -535,10 +548,12 @@ class Checker:
                      [self.ev(f"{ids[0].split('（')[0]}/config.json", pointer="/fraction")], severity="warning", needs_review=True)
         failed = [p.artifact for p in self.files.values() if p.artifact.parse_status == "failed" or p.artifact.error]
         for a in failed:
+            self._subject = a.path
             self.add(None, "parse", INSUFFICIENT, [f"{a.path}：{a.error}"], "该文件不能作为证据使用。", "检查文件是否完整",
                      [Evidence(Locator(a.path), sha256=a.sha256)])
 
     def _summary(self, s: dict[str, Any]) -> None:
+        self._subject = s["path"]
         mismatches, checked, missing, ckpt_bad = [], 0, [], []
         for i, rec in enumerate(s["records"]):
             rid = basename(str(rec["evaluation"]))
@@ -582,6 +597,7 @@ class Checker:
                      "汇总文件中的数值与对应运行的原始 metrics.json 完全一致，引用的 checkpoint 存在且与轮次对应。", evidence=ev)
 
     def _selected_weights(self, sel: dict[str, Any]) -> None:
+        self._subject = sel["path"]
         rec, facts, problems = sel["record"], [], []
         ev = [self.ev(sel["path"], rec.get("weight_sha256"), pointer="/weight_sha256", role="secondary")]
         facts.append(f"{sel['path']} 记录：训练比例 {_pct(sel['fraction'])}，第 {sel['epoch']} 轮，{sel['checkpoint']}，"
@@ -651,6 +667,7 @@ class Checker:
 
         package=True: a package manifest, whose folder should contain exactly the listed files.
         package=False: a project inventory (sha256sum format) that only covers the files it names."""
+        self._subject = rel
         base = PurePosixPath(rel).parent
         matched, mismatched, missing = 0, [], []
         listed = set()
@@ -691,6 +708,7 @@ class Checker:
                      evidence=ev)
 
     def _comparability(self) -> None:
+        self._subject = "eval_runs"
         runs = [r for r in self.eval_runs() if float(r.attrs.get("fraction", -1)) not in self.excluded and r.complete]
         if len(runs) < 2:
             return

@@ -111,28 +111,44 @@ def cmd_review(args: argparse.Namespace) -> int:
     if not j.exists():
         raise SystemExit("还没有报告，请先运行 check")
     rep = json.loads(j.read_text(encoding="utf-8"))
-    pending = [f for f in rep["findings"] if f["needs_review"] and f["id"] not in rep["decisions"].get("ack", {})]
+    pending = [f for f in rep["findings"] if f["needs_review"] and f["key"] not in rep["decisions"].get("ack", {})]
     if not pending:
         print("没有待确认的事项")
     for f in pending:
         print(f"{f['id']} [{f['check']}] " + " / ".join(f["facts"]))
         print(f"    建议：{f['action']}")
     print("\n裁定方式：decide PROJECT --claim CID --run RUN_ID --note ...（指定主张对应的运行）"
-          "\n          decide PROJECT --ack FID --note ...（确认已知情况）")
+          "\n          decide PROJECT --ack FID --note ... [--status verified]（确认已知情况）")
     return 0
 
 
 def cmd_decide(args: argparse.Namespace) -> int:
+    """Decisions are stored under stable content keys; the visible ids (C012, F154) are only shortcuts."""
     state = state_dir(args.project)
     state.mkdir(parents=True, exist_ok=True)
     decisions = load_decisions(state)
+    j = state / "report.json"
+    rep = json.loads(j.read_text(encoding="utf-8")) if j.exists() else {"claims": [], "findings": []}
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if args.status and args.status not in STATUS_ZH:
+        raise SystemExit(f"--status 只能是 {', '.join(STATUS_ZH)}")
     if args.claim and args.run:
-        decisions.setdefault("claim_run", {})[args.claim] = args.run
-        decisions.setdefault("log", []).append({"at": at, "claim": args.claim, "run": args.run, "note": args.note})
+        claim = next((c for c in rep["claims"] if args.claim in (c["id"], c["key"])), None)
+        if claim is None:
+            raise SystemExit(f"最新报告中没有主张 {args.claim}，请先运行 check")
+        decisions.setdefault("claim_run", {})[claim["key"]] = args.run
+        decisions.setdefault("log", []).append({"at": at, "claim": claim["key"], "claim_text": claim["text"][:120],
+                                                "run": args.run, "note": args.note})
     elif args.ack:
-        decisions.setdefault("ack", {})[args.ack] = {"note": args.note}
-        decisions.setdefault("log", []).append({"at": at, "ack": args.ack, "note": args.note})
+        finding = next((f for f in rep["findings"] if args.ack in (f["id"], f["key"])), None)
+        if finding is None:
+            raise SystemExit(f"最新报告中没有发现 {args.ack}，请先运行 check")
+        entry = {"note": args.note, "at": at}
+        if args.status:
+            entry["status"] = args.status
+        decisions.setdefault("ack", {})[finding["key"]] = entry
+        decisions.setdefault("log", []).append({"at": at, "ack": finding["key"], "check": finding["check"],
+                                                "note": args.note, "status": args.status})
     else:
         raise SystemExit("需要 --claim 和 --run，或 --ack")
     (state / "decisions.json").write_text(json.dumps(decisions, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -166,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--claim")
             p.add_argument("--run")
             p.add_argument("--ack")
+            p.add_argument("--status", help="人工裁定后的状态，例如 verified（会在报告中注明）")
             p.add_argument("--note", default="")
     args = ap.parse_args(argv)
     if not args.project.is_dir():

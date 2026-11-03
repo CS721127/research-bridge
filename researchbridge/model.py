@@ -69,6 +69,7 @@ class Claim:
     places: int | None = None  # decimal places of the claimed value (as a fraction 0..1)
     display: str | None = None  # the value exactly as written in the report, e.g. "67.07%"
     source: str = "extracted"  # extracted | user
+    key: str = ""  # stable across runs (content-derived); decisions refer to this, never to the positional id
 
 
 @dataclass
@@ -100,6 +101,8 @@ class Finding:
     evidence: list[Evidence] = field(default_factory=list)
     severity: str = "info"  # info | warning | error
     needs_review: bool = False
+    key: str = ""  # stable across runs: check + claim key, or check + subject for project-level checks
+    decided: dict[str, Any] | None = None  # a human decision applied to this finding
 
 
 def to_jsonable(obj: Any) -> Any:

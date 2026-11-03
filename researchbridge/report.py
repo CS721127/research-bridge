@@ -110,11 +110,16 @@ def render_md(rep: dict[str, Any]) -> str:
             "共 " + str(len(rep["tool_executions"])) + " 次：" + "，".join(f"{k} {v}" for k, v in sorted(tools.items()))
             + (f"；失败 {len(failed)} 次" if failed else "；无失败") + "。完整参数与结果见 JSON 报告。", ""]
     if rep["decisions"]:
+        by_key = {c["key"]: c for c in rep["claims"]}
+        fby_key = {f["key"]: f for f in rep["findings"]}
         out += ["## 人工裁定", ""]
-        for cid, run in sorted(rep["decisions"].get("claim_run", {}).items()):
-            out.append(f"- 主张 {cid} 对应运行 {run}")
-        for fid, d in sorted(rep["decisions"].get("ack", {}).items()):
-            out.append(f"- {fid} 已确认：{d.get('note', '')}")
+        for key, run in sorted(rep["decisions"].get("claim_run", {}).items()):
+            c = by_key.get(key)
+            out.append(f"- 主张 {c['id'] + ' ' + _loc(c['locator']) if c else key + '（当前报告中已无此主张）'} 对应运行 {run}")
+        for key, d in sorted(rep["decisions"].get("ack", {}).items()):
+            f = fby_key.get(key)
+            label = f"{f['id']} {f['check']}" if f else f"{key}（当前报告中已无此发现）"
+            out.append(f"- {label}：{d.get('note', '')}" + (f"（状态定为{STATUS_ZH.get(d['status'], d['status'])}）" if d.get("status") else ""))
         out.append("")
     out += ["## 局限", "",
             "- 主张由规则从报告表格和固定句式中抽取；未抽取的陈述列在上方，没有被检查。",
