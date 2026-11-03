@@ -26,6 +26,7 @@ BINARY = {".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".zip", ".tar", ".gz",
           ".jpg", ".jpeg", ".gif", ".parquet", ".arrow", ".h5"}
 MAX_PARSE_BYTES = 20 * 1024 * 1024
 SKIP_DIRS = {".git", "__pycache__", ".ipynb_checkpoints", ".venv", "node_modules", ".researchbridge"}
+SKIP_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}  # OS metadata, never research evidence
 
 
 @dataclass
@@ -96,7 +97,7 @@ def ingest(root: Path) -> dict[str, Parsed]:
     out: dict[str, Parsed] = {}
     for path in sorted(root.rglob("*")):
         rel_parts = path.relative_to(root).parts
-        if any(p in SKIP_DIRS for p in rel_parts) or not path.is_file():
+        if any(p in SKIP_DIRS for p in rel_parts) or path.name in SKIP_FILES or not path.is_file():
             continue
         rel = path.relative_to(root).as_posix()
         suffix = path.suffix.lower()

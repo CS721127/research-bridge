@@ -170,10 +170,11 @@ class Extractor:
                 if items:
                     hit = True
                     self.add("located", line, loc, context={"items": items, "path": located[2].rstrip("/")})
+            # Only explicit retention statements: an artifact list ("预测、错误明细和代码均保留") or 均/都保留.
             # "保留证据" describes what a program does on failure, not which files were kept.
             if "保留" in line and "保留证据" not in line and not located:
                 items = sorted({v for k, v in self.RETAINED.items() if k in line})
-                if items:
+                if len(items) >= 2 or (items and re.search(r"[均都]保留", line)):
                     hit = True
                     self.add("retained", line, loc, context={"items": items})
             if not hit and re.search(r"\d+(?:\.\d+)?\s*%|\bF1\b|precision|recall", line, re.I):

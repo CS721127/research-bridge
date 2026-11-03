@@ -55,3 +55,49 @@ services/api/.venv/bin/python -m researchbridge check ~/Documents/tmp/9444/epoch
 2. 用户确认 `fraction` 字段含义后，用 `decide --ack` 记录。
 3. 在 Regional Style Transfer 项目上试运行 `scan`，记录哪些结构无法识别，作为规则扩展的依据。
 4. Phase 2 前，建立人工标注的小型案例集（字段抽取、匹配、冲突 P/R、错误肯定率），作为 Agent 对照的基线。
+
+## 2026-11-03（续）· Phase 1 加固：多包目录、权重哈希、哈希清单、第二个项目诊断
+
+### 做了什么
+
+- **从上一级目录扫描**：`check ~/Documents/tmp/9444` 现在能自动找到报告（项目根目录及直接包含运行目录的文件夹中的 .md），
+  报告里的相对路径模式按报告所在目录解析，汇总文件中的运行按目录名对应。
+- **选定权重核对**：识别记录了 `checkpoint` 与 `weight_sha256` 的文件（如 `selection_info.json`），按需计算权重文件哈希，
+  并关联到训练检查点和该轮评估的 F1；同名 zip 只比较成员名和大小。哈希先于主张检查计算，
+  “检查点均保留”类主张会计入单独保存且哈希一致的权重。
+- **打包说明**：权重/优化器缺失时，引用包内说明文件中“已排除”的原句作为证据。
+- **哈希清单**：支持 JSON 清单（路径 + sha256）和 `sha256sum` 格式文本清单；条目按清单目录或项目根目录解析。
+  不带日期的清单出现不一致记为冲突；带日期或 release 标记的清单视为快照，不一致记为证据不足（当前文件已不是那个版本）。
+- 忽略 `.DS_Store` 等系统文件；默认不从 AGENTS / CLAUDE / CODEX / *TASK* 等说明文件抽取主张；
+  “保留”类主张要求列出至少两类产物或写明“均/都保留”。
+
+### 实际执行的命令与结果
+
+```bash
+services/api/.venv/bin/python -m pytest researchbridge/tests -q          # 19 passed
+services/api/.venv/bin/python -m pytest services/api/tests -q            # 42 passed（旧代码未改动）
+services/api/.venv/bin/python -m researchbridge check ~/Documents/tmp/9444
+services/api/.venv/bin/python -m researchbridge check ~/Documents/project C
+```
+
+- NER 上一级目录：已验证 150、证据不足 3、冲突 0；718 次工具调用（358 次哈希）；重复运行报告逐字节相同。
+  三个选定适配器的权重哈希与 `selection_info.json` 一致，并对应到训练检查点和该轮 dev F1；
+  `file_manifest.json` 列出的 355 个文件哈希全部一致。README 第 7 行“每轮权重及优化器”仍为证据不足：
+  15 个检查点中只有 3 个（各比例最佳轮次）的权重被单独保存，打包说明写明其余权重与优化器被排除。
+- Regional Style Transfer（诊断性运行，未做针对性规则）：1,198 个文件，**0 个运行被识别**。
+  得到的发现全部来自 6 个哈希清单：`records/FILE_SHA256.txt` 中 6 个文件（如 README.md、decision_log.jsonl）在记录后被修改（冲突）；
+  4 个带日期的发布/修复清单中部分文件已不是快照版本；数据集清单的 42 个文件不在本目录（数据可能在 Colab 或其他位置）。
+  README 状态表中的研究主张（GPU 输出 32/32 哈希一致、单评者盲评、P2 未执行等）被列为“尚未检查”。
+
+### 从第二个项目得到的结论
+
+- 运行识别目前依赖 NER 项目的约定（`config.json` / `metrics.json` / `train_*` / `eval_*`），对生成类项目无效：
+  Style Transfer 的证据是图像、逐图 `.png.json` 元数据、盲评目录（R1/R2/R3）、审计和决策日志。
+- 只有示例文件使用 `run_id + status: planned` 格式，没有真实运行清单，因此暂不实现基于清单的运行识别（避免过度设计）。
+- 这些属于转型文档的 Phase 3（多模态与视觉证据），在 Phase 2 之后处理。
+
+### 下一步
+
+1. （等待用户）确认 NER 评估配置中 `fraction` 字段的含义，用 `decide --ack F154 --note ...` 记录。
+2. 建立人工标注的小型案例集，作为 Phase 2 Agent 与规则基线对照的评测（字段抽取、运行匹配、冲突 P/R、错误肯定率）。
+3. Phase 2：在确定性工具之上加入有边界的调查 Agent（复用旧的模型适配器与用量保护），先从“主张无法自动关联运行时提出候选与问题”做起。

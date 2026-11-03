@@ -10,9 +10,12 @@ Absence of evidence is reported as insufficient, never as conflicting.
 
 from __future__ import annotations
 
+import hashlib
 import re
+import zipfile
+from collections import Counter
 from decimal import ROUND_HALF_UP, Decimal
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from .ingest import Parsed
@@ -26,10 +29,19 @@ ITEM_FILES = {"predictions": "predictions.jsonl", "error_details": "error_detail
 
 
 class Checker:
-    def __init__(self, files: dict[str, Parsed], runs: dict[str, Run], decisions: dict[str, Any] | None = None):
+    def __init__(self, files: dict[str, Parsed], runs: dict[str, Run], decisions: dict[str, Any] | None = None,
+                 root: Path | None = None):
         self.files = files
         self.runs = runs
+        self.root = root  # absolute project path, needed only to hash large files on demand
         self.decisions = decisions or {}
+        # Runs are referenced by folder name from other files (often with another machine's absolute path).
+        self.by_name: dict[str, list[Run]] = {}
+        for r in runs.values():
+            self.by_name.setdefault(PurePosixPath(r.path).name, []).append(r)
+        parents = Counter(str(PurePosixPath(r.path).parent) for r in runs.values() if r.kind == "eval")
+        self.exp_dir = parents.most_common(1)[0][0] if parents else "."  # the experiment's own folder
+        self.selected = self._selections()
         self.findings: list[Finding] = []
         self.tools: list[ToolExecution] = []
         self.excluded: set[float] = set()
@@ -64,13 +76,55 @@ class Checker:
     def ev(self, path: str, value: Any = None, role: str = "primary", **loc: Any) -> Evidence:
         return Evidence(Locator(path, **loc), value=value, sha256=self.sha(path), role=role)
 
+    def in_exp(self, rel: str) -> bool:
+        return self.exp_dir == "." or rel.startswith(self.exp_dir + "/")
+
+    def exp_path(self, rel: str) -> str:
+        return rel if self.exp_dir == "." else f"{self.exp_dir}/{rel}"
+
     def _find_plan(self) -> dict[str, Any]:
-        for rel in sorted(self.files):
-            p = self.files[rel]
-            if PurePosixPath(rel).name in ("plan.json", "protocol.json") and isinstance(p.data, dict):
-                if "candidate_epochs" in p.data or "epochs" in p.data:
-                    return {**p.data, "_path": rel}
+        """The plan in the experiment's own folder (not some other plan elsewhere in a larger tree)."""
+        for name in ("plan.json", "protocol.json"):
+            p = self.files.get(self.exp_path(name))
+            if p is not None and isinstance(p.data, dict) and ("candidate_epochs" in p.data or "epochs" in p.data):
+                return {**p.data, "_path": p.artifact.path}
         return {}
+
+    def run_by_name(self, name: str) -> Run | None:
+        found = self.by_name.get(name, [])
+        return found[0] if len(found) == 1 else None
+
+    def hash_file(self, rel: str) -> str | None:
+        """SHA-256 of a file; large binaries are only listed at ingest, so hash them here when a record needs it."""
+        p = self.files.get(rel)
+        if p is not None and p.artifact.sha256:
+            return p.artifact.sha256
+        if self.root is None:
+            return None
+        h = hashlib.sha256()
+        with open(self.root / rel, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _selections(self) -> list[dict[str, Any]]:
+        """Records that name a selected checkpoint and the hash of its weights (e.g. selection_info.json)."""
+        out = []
+        for rel in sorted(self.files):
+            d = self.files[rel].data
+            if isinstance(d, dict) and "checkpoint" in d and "weight_sha256" in d:
+                folder = str(PurePosixPath(rel).parent)
+                weights = [w for w in self.files if str(PurePosixPath(w).parent) == folder
+                           and w.endswith(("adapter_model.safetensors", "model.safetensors", "pytorch_model.bin"))]
+                frac = d.get("fraction")
+                try:
+                    frac = float(frac)
+                    frac = frac / 100 if frac > 1 else frac
+                except (TypeError, ValueError):
+                    frac = None
+                out.append({"path": rel, "record": d, "fraction": frac, "epoch": d.get("epoch"),
+                            "checkpoint": str(d["checkpoint"]), "weights": weights[0] if weights else None})
+        return out
 
     def eval_runs(self, fraction: float | None = None, epoch: int | None = None) -> list[Run]:
         out = []
@@ -114,6 +168,11 @@ class Checker:
 
     # ------------------------------------------------------------- claims
     def check(self, claims: list[Claim]) -> None:
+        for sel in self.selected:  # hash selected weights first: retention claims depend on the result
+            if sel["weights"]:
+                actual = self.tool("hash_file", {"path": sel["weights"]}, lambda sel=sel: self.hash_file(sel["weights"]))
+                sel["actual_sha256"] = actual
+                sel["hash_ok"] = actual is not None and actual == str(sel["record"]["weight_sha256"]).lower()
         for c in claims:
             if c.kind == "excluded":
                 self.excluded.add(float(c.context["fraction"]))
@@ -324,7 +383,7 @@ class Checker:
         frac = c.context["fraction"]
         evals = self.eval_runs(frac)
         trains = [r.id for r in self.runs.values() if r.kind == "train" and abs(float(r.attrs.get("fraction", -1)) - frac) < 1e-9]
-        logs = [rel for rel in self.files if rel.startswith("logs/") and f"_{int(round(frac * 100)):03d}_" in rel]
+        logs = [rel for rel in self.files if rel.startswith(self.exp_path("logs/")) and f"_{int(round(frac * 100)):03d}_" in rel]
         in_summary = [s["path"] for s in self.summaries() if any(abs(float(rec.get("fraction", -1)) - frac) < 1e-9 for rec in s["records"])]
         facts = [f"报告写训练比例 {_pct(frac)} 被取消、不纳入比较",
                  f"评估运行：{[r.id for r in evals] or '无'}；训练目录：{trains or '无'}；相关日志 {len(logs)} 个",
@@ -339,11 +398,13 @@ class Checker:
         self._items(c, c.context["items"], None)
 
     def check_located(self, c: Claim) -> None:
-        pattern = c.context["path"]
+        # Paths in a report are relative to the report's own folder.
+        base = str(PurePosixPath(c.locator.path).parent)
+        pattern = c.context["path"] if base == "." else f"{base}/{c.context['path']}"
         rx = re.compile("^" + re.escape(pattern).replace("XXX", r"\d+").replace("N", r"\d+").replace(r"\*", r"[^/]+") + "$")
         dirs = sorted({str(PurePosixPath(rel).parent) for rel in self.files if rx.match(str(PurePosixPath(rel).parent))})
         if not dirs and pattern.rstrip("/").endswith("logs"):
-            dirs = ["logs"]
+            dirs = [pattern.rstrip("/")]
         self._items(c, c.context["items"], dirs)
 
     def _items(self, c: Claim, items: list[str], dirs: list[str] | None) -> None:
@@ -361,25 +422,31 @@ class Checker:
                 have = [r.id for r in train_runs if r.attrs.get("checkpoints")]
                 n_ckpt = sum(len(r.attrs.get("checkpoints", [])) for r in train_runs)
                 n_w = sum(len(r.attrs.get("checkpoints_with_weights", [])) for r in train_runs)
+                elsewhere = self._weights_elsewhere(train_runs)
                 facts.append(f"checkpoints：{len(have)}/{len(train_runs)} 个训练目录有 checkpoint 子目录；"
-                             f"{n_w}/{n_ckpt} 个 checkpoint 含权重文件")
+                             f"{n_w}/{n_ckpt} 个 checkpoint 目录内含权重文件")
+                if elsewhere:
+                    facts.append(f"另有 {len(elsewhere)} 个 checkpoint 的权重单独保存并通过哈希核对：{', '.join(elsewhere)}")
                 # A model checkpoint without weights cannot be loaded, so folders alone do not support the claim.
-                if len(have) < len(train_runs) or not train_runs or n_w < n_ckpt:
+                if len(have) < len(train_runs) or not train_runs or n_w + len(elsewhere) < n_ckpt:
                     absent.append(item)
             elif item in ("weights", "optimizer"):
                 fname = ("adapter_model.safetensors", "model.safetensors", "pytorch_model.bin") if item == "weights" else ("optimizer.pt",)
                 targets = dirs if dirs is not None else [f"{r.path}/checkpoints/checkpoint-{s}" for r in train_runs for s in r.attrs.get("checkpoints", [])]
                 have = [d for d in targets if any(f"{d}/{n}" in self.files for n in fname)]
                 facts.append(f"{item}：{len(have)}/{len(targets)} 个 checkpoint 目录含 {'/'.join(fname)}")
-                if len(have) < len(targets) or not targets:
+                elsewhere = self._weights_elsewhere(train_runs) if item == "weights" else []
+                if elsewhere:
+                    facts.append(f"另有 {len(elsewhere)} 个 checkpoint 的权重单独保存并通过哈希核对：{', '.join(elsewhere)}")
+                if len(have) + len(elsewhere) < len(targets) or not targets:
                     absent.append(item)
             elif item == "code":
-                have = [rel for rel in self.files if rel.endswith((".py", ".ipynb"))]
+                have = [rel for rel in self.files if rel.endswith((".py", ".ipynb")) and self.in_exp(rel)]
                 facts.append(f"code：{len(have)} 个 .py/.ipynb 文件")
                 if not have:
                     absent.append(item)
             elif item == "logs":
-                have = [rel for rel in self.files if rel.endswith(".log")]
+                have = [rel for rel in self.files if rel.endswith(".log") and self.in_exp(rel)]
                 facts.append(f"logs：{len(have)} 个 .log 文件")
                 if not have:
                     absent.append(item)
@@ -390,10 +457,40 @@ class Checker:
         status = VERIFIED if not absent and not problems else INSUFFICIENT
         inference = ("报告列出的文件在本目录中都能找到。" if status == VERIFIED else
                      f"本目录中找不到完整的 {', '.join(absent or problems)}；这不说明它们不存在，可能另行保存。")
-        if {"weights", "checkpoints"} & set(absent) and "without_weights" in "".join(self.files):
-            inference += " 本目录名/文件名包含 without_weights，权重可能被单独打包。"
+        evidence = [Evidence(c.locator)]
+        if {"weights", "checkpoints", "optimizer"} & set(absent):
+            stmt = self._exclusion_statement()
+            if stmt:
+                facts.append(f"{stmt.short()} 说明：{stmt.text}")
+                inference += " 打包说明明确写了这些文件被排除在本包之外，因此缺失是有意的，不是丢失。"
+                evidence.append(Evidence(stmt, sha256=self.sha(stmt.path)))
         self.add(c, "retained", status, facts, inference, "" if status == VERIFIED else "确认这些文件的保存位置",
-                 [Evidence(c.locator)])
+                 evidence)
+
+    def _weights_elsewhere(self, train_runs: list[Run]) -> list[str]:
+        """Checkpoints whose weights are stored outside the run folder and match a recorded hash."""
+        out = []
+        for sel in self.selected:
+            if not sel.get("hash_ok"):
+                continue
+            for r in train_runs:
+                step = re.match(r"checkpoint-(\d+)$", sel["checkpoint"])
+                if (step and sel["fraction"] is not None and abs(float(r.attrs.get("fraction", -1)) - sel["fraction"]) < 1e-9
+                        and int(step[1]) in r.attrs.get("checkpoints", [])):
+                    out.append(f"{r.id.split('/')[-1]}/{sel['checkpoint']}")
+        return sorted(out)
+
+    def _exclusion_statement(self) -> Locator | None:
+        """A packaging note saying weights were deliberately left out (e.g. PACKAGE_README.txt)."""
+        rx = re.compile(r"weights?[^.\n]{0,120}\bexclud|exclud[^.\n]{0,120}\bweights?|不含权重|权重[^。\n]{0,30}(排除|未包含)", re.I)
+        for rel in sorted(self.files):
+            p = self.files[rel]
+            if p.artifact.kind in ("text", "markdown"):
+                for i, line in enumerate(p.lines, 1):
+                    for sentence in re.split(r"(?<=[.。])\s+", line):
+                        if rx.search(sentence):
+                            return Locator(rel, line=i, text=sentence.strip()[:200])
+        return None
 
     # ---------------------------------------------------- project checks
     def summaries(self) -> list[dict[str, Any]]:
@@ -413,6 +510,17 @@ class Checker:
         for s in self.summaries():
             self._summary(s)
         self._comparability()
+        for sel in self.selected:
+            self._selected_weights(sel)
+        for rel in sorted(self.files):
+            p = self.files[rel]
+            d = p.data
+            if isinstance(d, list) and len(d) >= 3 and all(isinstance(x, dict) and "path" in x and "sha256" in x for x in d):
+                self._manifest(rel, d, package=True)
+            elif p.artifact.kind == "text" and p.lines:
+                entries = _sha256sum_entries(p.lines)
+                if entries:
+                    self._manifest(rel, entries, package=False)
         for r in sorted(self.runs.values(), key=lambda r: r.id):
             amb = [n for n in r.notes if "fraction=" in n and "training_fraction" in n]
             if amb:
@@ -434,7 +542,7 @@ class Checker:
         mismatches, checked, missing, ckpt_bad = [], 0, [], []
         for i, rec in enumerate(s["records"]):
             rid = basename(str(rec["evaluation"]))
-            run = self.runs.get(rid)
+            run = self.run_by_name(rid)
             if run is None or not run.metrics:
                 missing.append(rid)
                 continue
@@ -445,7 +553,7 @@ class Checker:
                         mismatches.append(f"{rid}.{k}: 汇总 {rec[k]} ≠ 原始 {run.metrics[k]}")
             if rec.get("adapter"):
                 step = basename(str(rec["adapter"]))
-                train = next((t for t in self.runs.values() if t.kind == "train"
+                train = next((t for t in self.runs.values() if t.kind == "train" and self.in_exp(t.path)
                               and abs(float(t.attrs.get("fraction", -1)) - float(run.attrs.get("fraction", -2))) < 1e-9), None)
                 m = re.match(r"checkpoint-(\d+)$", step)
                 if train is None or not m or int(m[1]) not in train.attrs.get("checkpoints", []):
@@ -473,6 +581,115 @@ class Checker:
             self.add(None, "summary_consistency", VERIFIED, facts,
                      "汇总文件中的数值与对应运行的原始 metrics.json 完全一致，引用的 checkpoint 存在且与轮次对应。", evidence=ev)
 
+    def _selected_weights(self, sel: dict[str, Any]) -> None:
+        rec, facts, problems = sel["record"], [], []
+        ev = [self.ev(sel["path"], rec.get("weight_sha256"), pointer="/weight_sha256", role="secondary")]
+        facts.append(f"{sel['path']} 记录：训练比例 {_pct(sel['fraction'])}，第 {sel['epoch']} 轮，{sel['checkpoint']}，"
+                     f"dev_f1={rec.get('dev_f1')}")
+        if not sel["weights"]:
+            return self.add(None, "selected_weights", INSUFFICIENT, facts + ["同一目录没有权重文件"],
+                            "记录了权重哈希，但找不到权重文件。", "确认权重文件位置", ev)
+        size = self.files[sel["weights"]].artifact.size
+        facts.append(f"{sel['weights']}（{size / 1e6:.1f} MB）SHA-256 = {(sel.get('actual_sha256') or '无法计算')[:16]}…，"
+                     f"记录值 {str(rec['weight_sha256'])[:16]}…")
+        ev.append(Evidence(Locator(sel["weights"]), sha256=sel.get("actual_sha256"), role="recomputed"))
+        if not sel.get("hash_ok"):
+            problems.append("权重文件哈希与记录不一致" if sel.get("actual_sha256") else "无法计算权重哈希")
+        run = next(iter(self.eval_runs(sel["fraction"], sel["epoch"])), None) if sel["fraction"] is not None else None
+        if run and run.metrics and "f1" in run.metrics and rec.get("dev_f1") is not None:
+            same = abs(float(run.metrics["f1"]) - float(rec["dev_f1"])) < 1e-12
+            facts.append(f"对应评估 {run.metrics_source}#/f1 = {run.metrics['f1']}（{'一致' if same else '不一致'}）")
+            ev.append(self.ev(run.metrics_source, run.metrics["f1"], pointer="/f1"))
+            if not same:
+                problems.append("dev_f1 与评估结果不一致")
+            for key, attr in (("base_model", "model"), ("base_revision", "revision")):
+                if rec.get(key) is not None and run.attrs.get(attr) is not None and rec[key] != run.attrs[attr]:
+                    problems.append(f"{key} 与评估配置不同")
+        else:
+            facts.append("找不到对应的完整评估运行")
+            problems.append("无法关联评估")
+        train = next((t for t in self.runs.values() if t.kind == "train" and sel["fraction"] is not None
+                      and abs(float(t.attrs.get("fraction", -1)) - sel["fraction"]) < 1e-9), None)
+        step = re.match(r"checkpoint-(\d+)$", sel["checkpoint"])
+        if train and step and int(step[1]) in train.attrs.get("checkpoints", []):
+            facts.append(f"{train.id}/checkpoints/{sel['checkpoint']} 存在（训练记录中的同一检查点）")
+        else:
+            problems.append("训练目录中没有对应的 checkpoint")
+        for z in self._zip_copies(sel):
+            facts.append(z)
+        if problems and any("不一致" in p or "不同" in p for p in problems):
+            self.add(None, "selected_weights", CONFLICTING, facts + problems, "选定模型的记录与实际文件或评估不一致。",
+                     "核对权重文件与选择记录", ev)
+        elif problems:
+            self.add(None, "selected_weights", INSUFFICIENT, facts + problems, "选定权重无法完整关联到训练与评估记录。",
+                     "补充缺失的记录", ev)
+        else:
+            self.add(None, "selected_weights", VERIFIED, facts,
+                     "选定的权重文件与记录的哈希一致，并能对应到训练检查点和该轮的评估结果；这不代表已重新评估。",
+                     evidence=ev)
+
+    def _zip_copies(self, sel: dict[str, Any]) -> list[str]:
+        """A sibling <folder>.zip that claims to hold the same files: compare names and sizes (zip headers only)."""
+        folder = str(PurePosixPath(sel["path"]).parent)
+        zrel = f"{folder}.zip"
+        if zrel not in self.files or self.root is None:
+            return []
+        try:
+            with zipfile.ZipFile(self.root / zrel) as zf:
+                members = {PurePosixPath(i.filename).name: i.file_size for i in zf.infolist() if not i.is_dir()}
+        except (zipfile.BadZipFile, OSError) as e:
+            return [f"{zrel} 无法读取：{e}"]
+        local = {PurePosixPath(r).name: self.files[r].artifact.size for r in self.files
+                 if str(PurePosixPath(r).parent) == folder}
+        same = {n for n in local if members.get(n) == local[n]}
+        self.tools.append(ToolExecution("list_zip", {"path": zrel}, {"members": len(members), "same_name_and_size": len(same)}))
+        return [f"{zrel} 含 {len(members)} 个文件，其中 {len(same)}/{len(local)} 个与文件夹中同名文件大小相同"
+                + ("（未比较内容哈希）" if same else "")]
+
+    def _manifest(self, rel: str, entries: list[dict[str, Any]], package: bool) -> None:
+        """A hash inventory (path + sha256 per file): do the files still match what was recorded?
+
+        package=True: a package manifest, whose folder should contain exactly the listed files.
+        package=False: a project inventory (sha256sum format) that only covers the files it names."""
+        base = PurePosixPath(rel).parent
+        matched, mismatched, missing = 0, [], []
+        listed = set()
+        for e in entries:
+            # Entries are relative to the inventory's folder or to the project root, whichever exists.
+            cands = [str(base / e["path"]), str(PurePosixPath(e["path"]))]
+            target = next((t for t in cands if t in self.files), cands[0])
+            listed.add(target)
+            actual = self.tool("hash_file", {"path": target}, lambda t=target: self.hash_file(t)) if target in self.files else None
+            if target not in self.files:
+                missing.append(e["path"])
+            elif actual != str(e["sha256"]).lower():
+                mismatched.append(e["path"])
+            else:
+                matched += 1
+        package_files = [r for r in self.files if r.startswith(f"{base}/") and r != rel] if package else []
+        unlisted = [r for r in package_files if r not in listed]
+        facts = [f"{rel} 列出 {len(entries)} 个文件：{matched} 个哈希一致，{len(mismatched)} 个不一致，{len(missing)} 个缺失"]
+        if package:
+            facts.append(f"包目录中未列入清单的文件 {len(unlisted)} 个" + (f"：{[PurePosixPath(u).name for u in unlisted[:3]]}" if unlisted else ""))
+        facts += [f"不一致：{m}" for m in mismatched[:3]] + [f"缺失：{m}" for m in missing[:3]]
+        ev = [self.ev(rel, role="secondary")]
+        what = "包内文件" if package else "清单中的文件"
+        # A dated or release inventory is a snapshot: later edits mean "no longer that version", not a contradiction.
+        snapshot = bool(re.search(r"\d{4}-\d{2}-\d{2}|\d{8}|release|snapshot", PurePosixPath(rel).name, re.I))
+        if mismatched and snapshot:
+            self.add(None, "manifest_integrity", INSUFFICIENT, facts + ["该清单带日期或发布标记，是某一时刻的快照"],
+                     f"{len(mismatched)} 个文件已不是该快照记录的版本，当前文件不能代表那次发布；其余文件未变。",
+                     "如需复现该版本，从对应发布包取回原文件，而不是使用当前文件", ev, severity="warning")
+        elif mismatched:
+            self.add(None, "manifest_integrity", CONFLICTING, facts,
+                     f"{what}在记录哈希之后被修改；若是有意更新，应同时更新哈希清单。", "确认改动来源，并更新或保留旧清单", ev)
+        elif missing:
+            self.add(None, "manifest_integrity", INSUFFICIENT, facts, "清单中的部分文件不在本目录中。", evidence=ev)
+        else:
+            self.add(None, "manifest_integrity", VERIFIED, facts,
+                     f"{what}与记录的哈希逐个一致，记录之后没有被修改" + ("；清单外另有文件，见上。" if unlisted else "。"),
+                     evidence=ev)
+
     def _comparability(self) -> None:
         runs = [r for r in self.eval_runs() if float(r.attrs.get("fraction", -1)) not in self.excluded and r.complete]
         if len(runs) < 2:
@@ -491,6 +708,16 @@ class Checker:
         else:
             self.add(None, "comparability", VERIFIED, facts,
                      "模型版本、脚本哈希、数据哈希、评分协议、seed 和生成设置一致；训练比例不同是比较的自变量。", evidence=ev)
+
+
+_SHA_LINE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(\S.*?)\s*$")
+
+
+def _sha256sum_entries(lines: list[str]) -> list[dict[str, str]]:
+    """Parse `sha256sum` output ("<hex>  <path>"). Only treated as an inventory if most lines match."""
+    body = [l for l in lines if l.strip() and not l.lstrip().startswith("#")]
+    entries = [{"sha256": m[1].lower(), "path": m[2]} for l in body if (m := _SHA_LINE.match(l))]
+    return entries if len(entries) >= 2 and len(entries) >= 0.8 * len(body) else []
 
 
 def _summ(result: Any) -> Any:
@@ -524,7 +751,7 @@ def _pct(f: Any) -> str:
 
 
 def run_checks(files: dict[str, Parsed], runs: dict[str, Run], claims: list[Claim],
-               decisions: dict[str, Any] | None = None) -> Checker:
-    ch = Checker(files, runs, decisions)
+               decisions: dict[str, Any] | None = None, root: Path | None = None) -> Checker:
+    ch = Checker(files, runs, decisions, root)
     ch.check(claims)
     return ch

@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 from collections import Counter
 from datetime import datetime, timezone
@@ -30,6 +31,8 @@ from .resolve import discover_runs
 from .verify import run_checks
 
 REPO = Path(__file__).resolve().parents[1]
+# Instructions for people or coding agents, not research reports: never mined for claims by default.
+INSTRUCTION_FILES = re.compile(r"^(AGENTS|CLAUDE|CODEX[\w-]*|GEMINI|CONTRIBUTING|CODE_OF_CONDUCT|[\w-]*TASK[\w-]*)\.md$", re.I)
 
 
 def state_dir(project: Path) -> Path:
@@ -43,19 +46,25 @@ def load_decisions(state: Path) -> dict[str, Any]:
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
 
 
-def default_reports(files: dict) -> list[str]:
-    return sorted(rel for rel, p in files.items() if p.artifact.kind == "markdown" and "/" not in rel)
+def default_reports(files: dict, runs: dict | None = None) -> list[str]:
+    """Markdown at the project root, plus Markdown in folders that directly contain runs (experiment folders)."""
+    from pathlib import PurePosixPath
+
+    folders = {"."} | {str(PurePosixPath(r.path).parent) for r in (runs or {}).values()}
+    return sorted(rel for rel, p in files.items()
+                  if p.artifact.kind == "markdown" and str(PurePosixPath(rel).parent) in folders
+                  and not INSTRUCTION_FILES.match(PurePosixPath(rel).name))
 
 
 def analyse(project: Path, reports: list[str] | None, claims_file: Path | None, decisions: dict[str, Any]):
     files = ingest(project)
     runs = discover_runs(files)
-    reports = reports or default_reports(files)
+    reports = reports or default_reports(files, runs)
     missing = [r for r in reports if r not in files]
     if missing:
         raise SystemExit(f"找不到报告文件：{missing}")
     claims, unextracted = extract(files, reports, claims_file)
-    checker = run_checks(files, runs, claims, decisions)
+    checker = run_checks(files, runs, claims, decisions, project.resolve())
     rep = rpt.build(project, files, runs, claims, unextracted, checker.findings, checker.tools, decisions, reports)
     return files, claims, rep
 
@@ -75,7 +84,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
         a = r.attrs
         print(f"  {r.kind:5} {r.id:28} fraction={a.get('fraction')} epoch={a.get('epoch')} "
               f"{'完整' if r.complete else ('部分指标' if r.metrics else '')} {'；'.join(r.notes)[:80]}")
-    print("报告候选：" + ", ".join(default_reports(files)))
+    print("报告候选：" + ", ".join(default_reports(files, runs)))
     return 0
 
 
