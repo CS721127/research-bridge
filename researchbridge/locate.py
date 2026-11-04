@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import math
 import re
+import statistics
 from collections import Counter
 from dataclasses import dataclass, field
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import PurePosixPath
 from typing import Any, Iterator
 
@@ -19,6 +20,11 @@ from .ingest import Parsed
 
 HEX_NAME = re.compile(r"^[0-9a-f]{12,}$")  # per-sample records named by hash, not aggregate results
 MAX_INDEX_BYTES = 5 * 1024 * 1024
+MAX_LABEL_CHARS = 32  # a short string beside a number names the record; a long one is a free-text note
+MAX_TEXT_LINE = 600  # longer lines are dumps, not statements of a result
+NUMBER = re.compile(r"(?<![\w.\-/])[-−]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?![\w/]|\.\d)")
+KEY_VALUE = re.compile(r"([A-Za-z_][\w.\-]*)\s*[:=]\s*$")
+MEAN_HEADER = re.compile(r"mean|average|avg|平均|均值", re.I)
 STATS = {"mean", "value", "median", "estimate", "point", "avg", "average"}
 CONTAINERS = {"backbones", "backbone", "methods", "method", "results", "result", "metrics", "summary", "main",
               "data", "values", "stats", "by", "per", "all", "table", "rows", "items", "runs"}
@@ -40,6 +46,12 @@ class Entry:
     labels: frozenset[str]  # tokens naming the row: non-leaf path segments and label fields, minus containers
     keys: tuple[str, ...] = ()  # JSON path segments; empty for CSV cells
     parent: dict | None = None  # the record holding this value; its other fields can name a condition
+    text: str = ""  # for text sources: "kv" (key=value) or "nth" (position in the line)
+    page: int | None = None
+    line: int | None = None
+    cell: int | None = None
+    words: frozenset[str] = frozenset()  # text sources: the line's own words, without the file name
+    seq: int = 0  # text sources: line number within the page, cell or file
 
 
 @dataclass
@@ -49,6 +61,8 @@ class Index:
     by_path: dict[str, list[Entry]] = field(default_factory=dict)
     located: dict[tuple[str, str, frozenset[str]], list[Entry]] = field(default_factory=dict)  # entries_for cache
     voted: dict[tuple, frozenset] = field(default_factory=dict)  # _cell_votes cache; cleared when a value changes
+    by_label: dict[str, list[Entry]] = field(default_factory=dict)
+    rivals: dict[frozenset[str], set[str]] = field(default_factory=dict)  # see _note_rivals
     files: int = 0
     entries: int = 0
 
@@ -56,6 +70,8 @@ class Index:
         self.buckets.setdefault(int(round(e.value * BUCKET)), []).append(e)
         self.by_leaf.setdefault((e.path, e.leaf), []).append(e)
         self.by_path.setdefault(e.path, []).append(e)
+        for t in e.labels:
+            self.by_label.setdefault(t, []).append(e)
         self.entries += 1
 
     def matching(self, target: Decimal, places: int) -> list[Entry]:
@@ -71,8 +87,18 @@ class Index:
 
 
 def _rounds_to(value: float, target: Decimal, places: int) -> bool:
-    q = Decimal(1).scaleb(-places)
-    return Decimal(repr(value)).quantize(q, rounding=ROUND_HALF_UP) == target.quantize(q)
+    """Would a report print this value as target? Formatters differ on ties, so half-up, half-even and the
+    binary-exact result of printf all count. An integer cell must match exactly: 3.37 is not "3" in a rating."""
+    if places <= 0:
+        return Decimal(repr(value)) == target
+    try:
+        q = Decimal(1).scaleb(-places)
+        t = target.quantize(q)
+        d = Decimal(repr(value))
+        return d.quantize(q, rounding=ROUND_HALF_UP) == t or d.quantize(q, rounding=ROUND_HALF_EVEN) == t \
+            or Decimal(f"{value:.{places}f}") == t
+    except InvalidOperation:
+        return False
 
 
 def _label_tokens(parts: list[str]) -> frozenset[str]:
@@ -87,7 +113,7 @@ def _label_tokens(parts: list[str]) -> frozenset[str]:
 def _walk(x: Any, keys: list[str], labels: list[str],
           parent: dict | None = None) -> Iterator[tuple[list[str], list[str], float, dict | None]]:
     if isinstance(x, dict):
-        extra = [str(v) for k, v in x.items() if str(k).lower() in LABEL_KEYS and isinstance(v, str)]
+        extra = [v for k, v in x.items() if isinstance(v, str) and (str(k).lower() in LABEL_KEYS or len(v) <= MAX_LABEL_CHARS)]
         for k, v in x.items():
             yield from _walk(v, keys + [str(k)], labels + extra, x)
     elif isinstance(x, list):
@@ -106,23 +132,78 @@ def _leaf(keys: list[str]) -> str:
     return named[-1]
 
 
+def _path_labels(rel: str) -> list[str]:
+    """A file or folder name can name the row: logs/alpha.log, raw/beta/metrics.json."""
+    p = PurePosixPath(rel)
+    return [p.stem] + ([p.parent.name] if p.parent.name else [])
+
+
+def _index_text(idx: Index, rel: str, text: str, **where: Any) -> None:
+    """Numbers in free text: key=value lines by key, anything else by its position in the line."""
+    scope = f"p{where['page']}" if where.get("page") else f"c{where['cell']}" if where.get("cell") is not None else ""
+    for i, line in enumerate(text.splitlines(), 1):
+        if len(line) > MAX_TEXT_LINE or not any(ch.isdigit() for ch in line):
+            continue
+        found = list(NUMBER.finditer(line))
+        if not found:
+            continue
+        file_names = _path_labels(rel)
+        whole = _label_tokens([NUMBER.sub(" ", line)] + file_names)
+        own = _label_tokens([NUMBER.sub(" ", line)])
+        # In a table row the name comes first. Words after a number describe something else.
+        lead = _label_tokens([line[:found[0].start()]] + file_names)
+        for k, m in enumerate(found, 1):
+            value = float(m[0].replace("−", "-"))
+            if not math.isfinite(value):
+                continue
+            key = KEY_VALUE.search(line[:m.start()])
+            leaf, kind = (key[1], "kv") if key else (f"{scope}#{k}", "nth")
+            labels = whole if key else lead
+            at = dict(where)
+            if "page" in where:
+                pointer = f"p.{where['page']} 第{i}行"
+            elif "cell" in where:
+                pointer = f"cell {where['cell']} 输出第{i}行"
+            else:
+                pointer = f"line {i}"
+                at["line"] = i
+            idx.add(Entry(rel, pointer, value, leaf, labels, (), None, kind, words=own, seq=i, **at))
+
+
 def build_index(files: dict[str, Parsed]) -> Index:
     idx = Index()
     for rel, p in sorted(files.items()):
         a = p.artifact
-        if a.kind not in ("json", "csv") or a.size > MAX_INDEX_BYTES or HEX_NAME.match(PurePosixPath(rel).stem):
+        # A PDF's size is mostly figures; its text is small and already extracted.
+        if (a.size > MAX_INDEX_BYTES and a.kind != "pdf") or HEX_NAME.match(PurePosixPath(rel).stem) or a.parse_status != "parsed":
+            continue
+        if a.kind == "text":
+            idx.files += 1
+            _index_text(idx, rel, "\n".join(p.lines))
+            continue
+        if a.kind == "notebook":
+            idx.files += 1
+            for c in p.data or []:
+                _index_text(idx, rel, c.get("outputs") or "", cell=c["index"])
+            continue
+        if a.kind == "pdf":
+            idx.files += 1
+            for n, page in enumerate(p.data or [], 1):
+                _index_text(idx, rel, page, page=n)
+            continue
+        if a.kind not in ("json", "csv"):
             continue
         idx.files += 1
         if a.kind == "json":
             for keys, labels, value, parent in _walk(p.data, [], []):
                 leaf = _leaf(keys)
-                lab = _label_tokens([k for k in keys if k not in leaf.split("/")] + labels)
+                lab = _label_tokens([k for k in keys if k not in leaf.split("/")] + labels + _path_labels(rel))
                 idx.add(Entry(rel, "/" + "/".join(keys), value, leaf, lab, tuple(keys), parent))
         elif isinstance(p.data, list):
             for i, row in enumerate(p.data, start=2):  # line 1 is the header
                 if not isinstance(row, dict):
                     continue
-                labels = [v for v in row.values() if isinstance(v, str) and not _is_number(v)]
+                labels = [v for v in row.values() if isinstance(v, str) and not _is_number(v) and len(v) <= MAX_LABEL_CHARS] + _path_labels(rel)
                 for col, v in row.items():
                     if isinstance(v, str) and _is_number(v):
                         idx.add(Entry(rel, f"line {i}/{col}", float(v), str(col), _label_tokens(labels), (), row))
@@ -174,6 +255,11 @@ def template(entry: Entry, claim_tokens: set[str]) -> str:
     """The entry's location with row-specific parts wildcarded: /backbones/*/methods/*/coverage.
 
     Rows of one report column should share a template; validation and test MAE do not."""
+    if entry.text == "kv":
+        named = any(t == u for t in claim_tokens for u in tokens(entry.leaf))
+        return "text:*" if named else f"text:{entry.leaf}"
+    if entry.text:
+        return f"text:{entry.leaf}"
     if not entry.keys:
         return f"column:{entry.leaf}"
     n_leaf = len(entry.leaf.split("/"))
@@ -199,10 +285,16 @@ def scaled_target(value: Decimal, places: int, scale: str) -> tuple[Decimal, int
     return value, places
 
 
+def _matched(claim_tokens: set[str], e: Entry) -> int:
+    return sum(1 for t in claim_tokens if any(_token_matches(t, u) for u in e.labels))
+
+
 def label_hits(claim_tokens: set[str], entries: list[Entry]) -> list[Entry]:
-    """Entries naming this row at all. The gate is yes/no: path words like raw/test/correlation describe the
-    column, so they may lower a score (to rank similar rows) but must not rule a row out."""
-    return [e for e in entries if any(_token_matches(t, u) for t in claim_tokens for u in e.labels)]
+    """Entries that name this row as fully as any entry here does. Counting matched row words, not a score: words
+    shared by every row ("p1v1") cannot select a row, and descriptive path words must not rule one out."""
+    counted = [(_matched(claim_tokens, e), e) for e in entries]
+    top = max((n for n, _ in counted), default=0)
+    return [e for n, e in counted if n == top] if top else []
 
 
 def best_by_label(claim_tokens: set[str], entries: list[Entry]) -> tuple[float, list[Entry]]:
@@ -211,6 +303,16 @@ def best_by_label(claim_tokens: set[str], entries: list[Entry]) -> tuple[float, 
         return 0.0, []
     top = max(s for s, _ in scored)
     return top, [e for s, e in scored if s == top]
+
+
+def family(path: str, ctoks: set[str]) -> str:
+    """The file path with row names wildcarded: logs/alpha.log -> logs/*.log for row "alpha"."""
+    parts = path.split("/")
+    for i in range(max(0, len(parts) - 2), len(parts)):
+        for t in ctoks:
+            if not t.isdigit():
+                parts[i] = re.sub(rf"(?i)(?<![0-9a-z]){re.escape(t)}(?![0-9a-z])", "*", parts[i])
+    return "/".join(parts)
 
 
 def claim_tokens(c: Any) -> set[str]:
@@ -222,46 +324,117 @@ def claim_tokens(c: Any) -> set[str]:
 def infer_column_maps(claims: list[Any], idx: Index) -> dict[tuple[str, int], dict[str, Any]]:
     """For each report column, the (file, path template) that label-matched value hits agree on across rows.
 
-    A mapping needs a majority of the column's rows. Two files tied on support corroborate each other; two
+    A mapping needs at least half of the column's rows. Two files tied on support corroborate each other; two
     templates tied inside one file are ambiguous. Locations that agree on all rows but one are kept as alternates:
     if results are stored twice and the copies differ, that is a conflict, not a reason to pick the matching one."""
     by_col: dict[tuple[str, int], list[Any]] = {}
     for c in claims:
         by_col.setdefault((c.context["table"], c.context["col"]), []).append(c)
+    _note_rivals(claims, idx)
     maps = {}
     for col_key, cs in by_col.items():
         votes: Counter = Counter()
         for c in cs:
             votes.update(_cell_votes(c, idx))
-        if not votes:
-            continue
-        n = max(votes.values())
-        if n < 2 or n * 2 <= len(cs):  # a row agreeing with itself, or a minority, says nothing about the column
-            continue
-        tied: dict[str, list[tuple[str, str]]] = {}
-        for (path, tpl, sc), v in votes.items():
-            if v == n:
-                tied.setdefault(path, []).append((tpl, sc))
-        tied = {p: _prefer_single_valued(ts, p, cs, idx) for p, ts in tied.items()}
-        usable = sorted((p for p, ts in tied.items() if len(ts) == 1), key=lambda p: (not p.endswith(".json"), p))
-        if usable:
-            tpl, sc = tied[usable[0]][0]
-            m = {"path": usable[0], "template": tpl, "scale": sc, "support": n, "rows": len(cs), "also": usable[1:]}
-            m["condition"] = _infer_condition(cs, idx, m)
-            m["alternates"] = _alternates(votes, m, n)
+        # Free text only answers when no structured result does: position in a line is weak evidence.
+        structured = Counter({k: v for k, v in votes.items() if not _is_text(k)})
+        m = _choose_location(structured, cs, idx) or _choose_location(votes, cs, idx)
+        if m:
             maps[col_key] = m
     return maps
 
 
-def _alternates(votes: Counter, m: dict[str, Any], n: int) -> list[dict[str, Any]]:
-    """Other records of the same column. The same template in another file is a copy; a differently named field must
-    agree on at least three rows, so that merely similar columns (conditional vs unconditional gain) stay out."""
+def _is_text(vote: tuple[str, str, str]) -> bool:
+    return vote[1].startswith("text:")
+
+
+def _choose_location(votes: Counter, cs: list[Any], idx: Index) -> dict[str, Any] | None:
+    if not votes:
+        return None
+    n = max(votes.values())
+    if n < 2 or n * 2 < len(cs):  # a row agreeing with itself, or a minority, says nothing about the column
+        return None
+    tied: dict[str, list[tuple[str, str]]] = {}
+    for (path, tpl, sc), v in votes.items():
+        if v == n:
+            tied.setdefault(path, []).append((tpl, sc))
+    tied = {p: _prefer_single_valued(ts, p, cs, idx) for p, ts in tied.items()}
+    usable = sorted((p for p, ts in tied.items() if len(ts) == 1), key=_source_rank)
+    if not usable:
+        return None
+    tpl, sc = tied[usable[0]][0]
+    if tpl.startswith("text:") and not _reads_like_a_table(usable[0], tpl, sc, n, cs, idx):
+        return None
+    m = {"path": usable[0], "template": tpl, "scale": sc, "support": n, "rows": len(cs), "also": usable[1:]}
+    m["condition"] = _infer_condition(cs, idx, m)
+    precise: Counter = Counter()  # small integers coincide everywhere, so they cannot show a second record; 1314 can
+    for c in cs:
+        if c.places > 0 or abs(c.value) >= 100:
+            precise.update(_cell_votes(c, idx))
+    m["alternates"] = _alternates(votes, precise, m, n)
+    return m
+
+
+def _note_rivals(claims: list[Any], idx: Index) -> None:
+    """For each row, the words that name only some other row of its table. A line of free text holding one of them
+    is about that other row (or a paragraph about many), not a record of this one."""
+    by_table: dict[str, dict[str, set[str]]] = {}
+    for c in claims:
+        by_table.setdefault(c.context["table"], {})[c.context["row"]] = claim_tokens(c)
+    rivals: dict[frozenset[str], set[str]] = {}
+    for rows in by_table.values():
+        count = Counter(t for toks in rows.values() for t in toks)
+        for row, toks in rows.items():
+            others = {t for r, ts in rows.items() if r != row for t in ts if count[t] == 1 and len(t) > 1 and not t.isdigit()}
+            rivals.setdefault(frozenset(toks), set()).update(others)
+    if rivals != idx.rivals:
+        idx.rivals = rivals
+        idx.voted.clear()
+        idx.located.clear()
+
+
+def _names_this_row(e: Entry, ctoks: set[str], idx: Index) -> bool:
+    return not e.text or not (e.words & idx.rivals.get(frozenset(ctoks), set()))
+
+
+def _reads_like_a_table(path: str, tpl: str, sc: str, n: int, cs: list[Any], idx: Index) -> bool:
+    """Free text has to agree more strongly than a stored result: every row, or a clear majority on adjacent lines.
+    A real table's rows sit next to each other; numbers scattered through a paper do not."""
+    if n == len(cs):
+        return True
+    if n * 2 <= len(cs):
+        return False
+    lines = []
+    for c in cs:
+        target, places = scaled_target(c.value, c.places, sc)
+        ctoks = claim_tokens(c)
+        _, best = best_by_label(ctoks, entries_for(idx, path, tpl, ctoks))
+        lines += [e.seq for e in best if _rounds_to(e.value, target, places)]
+    return bool(lines) and max(lines) - min(lines) <= 2 * len(cs)
+
+
+def _source_rank(path: str) -> tuple[int, str]:
+    """Which of several agreeing sources to cite first: structured results, then tables, then free text."""
+    suffix = PurePosixPath(path).suffix.lower()
+    return ({".json": 0, ".csv": 1, ".tsv": 1}.get(suffix, 2), path)
+
+
+def _alternates(votes: Counter, precise: Counter, m: dict[str, Any], n: int) -> list[dict[str, Any]]:
+    """Other records of the same column. The same template in another file is a copy, and so is a per-row file
+    (raw/*/metrics.json). Any other field must agree on at least three informative rows, so that merely similar
+    columns (conditional vs unconditional gain) and chance matches on small integers stay out."""
     out = []
     for (path, tpl, sc), v in votes.items():
-        if (path, tpl) == (m["path"], m["template"]):
+        # Free text never counts as a second record: its position in a sentence cannot contradict a stored result.
+        if (path, tpl) == (m["path"], m["template"]) or tpl.startswith("text:"):
             continue
-        need = max(1, n - 1) if tpl == m["template"] else max(3, n - 1)
-        if v >= need:
+        if tpl == m["template"]:
+            ok = v >= max(1, n - 1)
+        elif "*" in path:
+            ok = precise[(path, tpl, sc)] >= max(2, n - 1)
+        else:
+            ok = precise[(path, tpl, sc)] >= max(3, n - 1)
+        if ok:
             out.append({"path": path, "template": tpl, "scale": sc, "support": v})
     return sorted(out, key=lambda a: (a["path"], a["template"]))
 
@@ -279,7 +452,8 @@ def _cell_votes(c: Any, idx: Index) -> frozenset:
         seen = set()
         for sc in scale_options(scale):
             target, places = scaled_target(c.value, c.places, sc)
-            seen |= {(e.path, template(e, ctoks), sc) for e in label_hits(ctoks, idx.matching(target, places))}
+            hits = [e for e in idx.matching(target, places) if _names_this_row(e, ctoks, idx)]
+            seen |= {(family(e.path, ctoks), template(e, ctoks), sc) for e in label_hits(ctoks, hits)}
         idx.voted[key] = frozenset(seen)
     return idx.voted[key]
 
@@ -333,9 +507,118 @@ def entries_for(idx: Index, path: str, tpl: str, ctoks: set[str]) -> list[Entry]
     key = (path, tpl, frozenset(ctoks))
     if key not in idx.located:
         leaf = tpl.split(":", 1)[1] if tpl.startswith("column:") else None
-        pool = idx.by_path.get(path, []) if leaf is None else idx.by_leaf.get((path, leaf), [])
-        idx.located[key] = [e for e in pool if template(e, ctoks) == tpl]
+        paths = [p for p in idx.by_path if family(p, ctoks) == path] if "*" in path else [path]
+        pool = [e for p in paths for e in (idx.by_path.get(p, []) if leaf is None else idx.by_leaf.get((p, leaf), []))]
+        idx.located[key] = [e for e in pool if template(e, ctoks) == tpl and _names_this_row(e, ctoks, idx)]
     return idx.located[key]
+
+
+def _aggregate_groups(idx: Index, c: Any) -> dict[tuple[str, str], list[Entry]]:
+    """This row's records grouped by location with numbers wildcarded: seed_1.json and seed_2.json are one group."""
+    ctoks = claim_tokens(c)
+    pool = {id(e): e for t in ctoks for e in idx.by_label.get(t, [])}
+    groups: dict[tuple[str, str], list[Entry]] = {}
+    for e in label_hits(ctoks, list(pool.values())):
+        groups.setdefault((re.sub(r"\d+", "#", e.path), template(e, ctoks)), []).append(e)
+    return {k: v for k, v in groups.items() if len(v) >= 2}
+
+
+def infer_aggregate_columns(claims: list[Any], idx: Index, maps: dict[tuple[str, int], dict[str, Any]]) -> dict[tuple[str, int], dict[str, Any]]:
+    """Columns that report a mean nothing stores: only where the report says so (± or "mean" in the header), and
+    only when at least half of the rows agree on the same group of records."""
+    by_col: dict[tuple[str, int], list[Any]] = {}
+    for c in claims:
+        by_col.setdefault((c.context["table"], c.context["col"]), []).append(c)
+    out = {}
+    for key, cs in by_col.items():
+        if not any(c.context.get("std") or MEAN_HEADER.search(c.context["column"]) for c in cs):
+            continue
+        # A location that stores the mean answers this directly. Any other match is one run that happens to equal it.
+        if key in maps and MEAN_HEADER.search(maps[key]["template"]):
+            continue
+        votes: Counter = Counter()
+        for c in cs:
+            groups = _aggregate_groups(idx, c)
+            for sc in scale_options(c.context.get("scale", "1")):
+                target, places = scaled_target(c.value, c.places, sc)
+                votes.update((g, sc) for g, es in groups.items() if _rounds_to(statistics.fmean(e.value for e in es), target, places))
+        top = votes.most_common(2)
+        if top and top[0][1] >= 2 and top[0][1] * 2 >= len(cs) and (len(top) == 1 or top[1][1] < top[0][1]):
+            (group, sc), n = top[0]
+            out[key] = {"group": group, "scale": sc, "support": n, "rows": len(cs)}
+    return out
+
+
+def stored_spread_disagrees(e: Entry, shown: str, scale: str) -> tuple[str, float] | None:
+    """The report writes "0.72 ± 0.09" and the record stores its own spread next to the mean."""
+    for k, v in (e.parent or {}).items():
+        if str(k).lower() in ("std", "stdev", "sd", "stderr") and isinstance(v, (int, float)):
+            parsed = Decimal(shown)
+            target, places = scaled_target(parsed, max(0, -parsed.as_tuple().exponent), scale)
+            return None if _rounds_to(float(v), target, places) else (str(k), float(v))
+    return None
+
+
+def aggregate_entries(idx: Index, a: dict[str, Any], c: Any) -> list[Entry]:
+    return _aggregate_groups(idx, c).get(tuple(a["group"]), [])
+
+
+# What a column claims to be, against where its numbers were found. Vocabulary is small on purpose: it only speaks
+# when both sides name something it knows and they differ, so an unknown word can never cause a finding.
+SPLITS = {"test": ("test", "测试"), "validation": ("val", "valid", "validation", "dev", "验证"), "train": ("train", "training", "训练")}
+METRICS = {"precision": ("precision", "精确率", "查准率"), "recall": ("recall", "召回", "查全率"), "f1": ("f1", "f1_score"),
+           "accuracy": ("accuracy", "acc", "top1", "准确率"), "auroc": ("auroc", "auc", "roc"), "mae": ("mae",), "rmse": ("rmse",),
+           "mse": ("mse",), "loss": ("loss", "损失"), "spearman": ("spearman",), "pearson": ("pearson",), "lpips": ("lpips",),
+           "ssim": ("ssim",), "psnr": ("psnr",)}
+HYPERPARAMETERS = {"momentum", "dropout", "lr", "decay", "seed", "temperature", "epochs", "warmup", "beta1", "beta2"}
+
+
+def _named(text: str, vocabulary: dict[str, tuple[str, ...]]) -> set[str]:
+    words = set(tokens(text))
+    return {name for name, aliases in vocabulary.items()
+            for a in aliases if a in words or (not a.isascii() and a in text)}
+
+
+def meaning_mismatch(header: str, location: str) -> tuple[str, str] | None:
+    """(kind, explanation) when the column header and the mapped location name different things."""
+    for label, vocabulary in (("划分", SPLITS), ("指标", METRICS)):
+        said, found = _named(header, vocabulary), _named(location, vocabulary)
+        if said and found and not said & found:
+            return label, f"列标题指{'、'.join(sorted(said))}，映射到的位置是{'、'.join(sorted(found))}"
+    said = _named(header, METRICS)
+    found = HYPERPARAMETERS & set(tokens(location))
+    if said and found and not _named(location, METRICS):
+        return "超参数", f"列标题指{'、'.join(sorted(said))}，映射到的字段是超参数 {'、'.join(sorted(found))}"
+    return None
+
+
+FAILED_STATUS = {"failed", "failure", "error", "errored", "aborted", "crashed", "killed", "cancelled", "canceled", "timeout", "incomplete", "partial"}
+DONE_FLAGS = {"completed", "complete", "finished", "success", "succeeded", "ok"}
+
+
+def record_problem(e: Entry) -> str | None:
+    """The record itself says the run did not finish."""
+    for k, v in (e.parent or {}).items():
+        key = str(k).lower()
+        if key in ("status", "state", "outcome", "result") and isinstance(v, str) and v.strip().lower() in FAILED_STATUS:
+            return f"{k} = {v}"
+        if key in DONE_FLAGS and v is False:
+            return f"{k} = false"
+    return None
+
+
+def counts_disagree(e: Entry) -> tuple[str, float] | None:
+    """A stored precision, recall or F1 that does not follow from the tp/fp/fn in the same record."""
+    p = {str(k).lower(): v for k, v in (e.parent or {}).items()}
+    name = str(e.keys[-1]).lower() if e.keys else ""
+    if name not in ("precision", "recall", "f1") or not all(isinstance(p.get(k), (int, float)) for k in ("tp", "fp", "fn")):
+        return None
+    tp, fp, fn = p["tp"], p["fp"], p["fn"]
+    denominator = {"precision": tp + fp, "recall": tp + fn, "f1": 2 * tp + fp + fn}[name]
+    if denominator <= 0:
+        return None
+    expected = (2 * tp if name == "f1" else tp) / denominator
+    return None if min(abs(e.value - expected), abs(e.value - expected * 100)) <= 5e-4 else (name, expected)
 
 
 def mapped_entry(idx: Index, m: dict[str, Any], ctoks: set[str]) -> Entry | None:
@@ -356,7 +639,7 @@ def infer_derived_columns(claims: list[Any], idx: Index, maps: dict[tuple[str, i
     for table, cs in by_table.items():
         rows = {c.context["row"]: c for c in cs}
         for col in sorted({c.context["col"] for c in cs}):
-            if (table, col) in maps:
+            if (table, col) in maps and not maps[(table, col)]["template"].startswith("text:"):
                 continue
             cells = [c for c in cs if c.context["col"] == col]
             header = cells[0].context["column"].lower()

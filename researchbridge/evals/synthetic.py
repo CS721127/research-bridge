@@ -311,7 +311,7 @@ def _run_pipeline(root: Path) -> dict[str, Any]:
     why = "目录里没有这个比例的运行"
     row(75, 1, missing, {k: (INSUFFICIENT, why) for k in missing}, None, None)
     _w(root / "report.md", "\n".join(lines) + "\n")
-    return {"name": tag, "project": str(root), "reports": ["report.md"], "origin": "synthetic", "split": "heldout",
+    return {"name": tag, "project": str(root), "reports": ["report.md"], "origin": "synthetic", "split": "dev",
             "exhaustive": True, "cases": cases}
 
 
@@ -322,7 +322,7 @@ SCENARIOS = [_clean_nested, _csv_only, _unknown_label_key, _one_wrong, _row_swap
 
 
 def build(root: Path) -> list[dict[str, Any]]:
-    """Write every scenario under root and return its labels. Synthetic projects count as held out from the rules."""
+    """Write every scenario under root and return its labels. These scenarios guided the 0.3.0 fixes, so they count as dev, not held out."""
     out = []
     for make in SCENARIOS:
         s = make()
@@ -330,7 +330,7 @@ def build(root: Path) -> list[dict[str, Any]]:
         for rel, data in s.files.items():
             _w(folder / rel, data)
         _w(folder / s.report, "\n".join(s.lines) + "\n")
-        out.append({"name": s.name, "project": str(folder), "reports": [s.report], "origin": "synthetic", "split": "heldout",
+        out.append({"name": s.name, "project": str(folder), "reports": [s.report], "origin": "synthetic", "split": "dev",
                     "exhaustive": True, "cases": s.cases})
     out.append(_run_pipeline(root / "run_folders"))
     return out

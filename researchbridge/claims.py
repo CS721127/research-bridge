@@ -138,10 +138,14 @@ class Extractor:
     def generic_row(self, loc: Locator, headers: list[str], cells: list[str]) -> bool:
         """Each numeric cell becomes a claim keyed by the row's leading text cells and its column header."""
         labels = []
-        for cell in cells:
+        # A leading row number is part of the row's name when text follows it, or when the column says it is an id.
+        if len(cells) > 1 and re.fullmatch(r"\d+", _strip_markup(cells[0])) and (
+                _first_number(cells[1]) is None or (headers and ID_HEADER.search(headers[0]))):
+            labels.append(_strip_markup(cells[0]))
+        for cell in cells[len(labels):]:
             if _first_number(cell) is not None:
                 break
-            labels.append(cell)
+            labels.append(_strip_markup(cell))
         row = " ".join(l for l in labels if l).strip()
         if not row:
             return False
@@ -153,11 +157,16 @@ class Extractor:
             header = headers[i]
             group = self._groups[i] if i < len(self._groups) else ""
             value, places = num
+            shown = _strip_markup(cell)
             scale = _header_scale(header)
-            self.add("table_value", loc.text or "", loc,
-                     context={"table": self._table, "column": header, "group": group, "row": row, "col": i,
-                              "scale": scale},
-                     metric=f"{group} {header}".strip(), value=value, places=places, display=cell.split("[")[0].strip())
+            if scale == "1" and "%" in shown:
+                scale = "pct"
+            context = {"table": self._table, "column": header, "group": group, "row": row, "col": i, "scale": scale}
+            std = re.search(r"±\s*(\d+(?:\.\d+)?)", shown)
+            if std:
+                context["std"] = std[1]
+            self.add("table_value", loc.text or "", loc, context=context,
+                     metric=f"{group} {header}".strip(), value=value, places=places, display=shown.split("[")[0].strip())
             added = True
         return added
 
@@ -170,8 +179,9 @@ class Extractor:
             rows, line_no = [], start_line
             rules = r"\\(toprule|midrule|bottomrule|hline|cmidrule\{[^}]*\})"
             for chunk in re.split(r"\\\\", body):
-                clean = re.sub(rules, "", chunk).strip()
-                lead = chunk[:len(chunk) - len(chunk.lstrip())].count("\n")  # blank lines before the row
+                bare = re.sub(rules, "", chunk)
+                clean = bare.strip()
+                lead = bare[:len(bare) - len(bare.lstrip())].count("\n")  # lines before the row, including rule lines
                 if clean:
                     rows.append((line_no + lead, clean, "\\midrule" in chunk))
                 line_no += chunk.count("\n")
@@ -261,8 +271,17 @@ class Extractor:
                 self.unextracted.append(loc)
 
 
+ID_HEADER = re.compile(r"^(#|id|no\.?|num|index|case|编号|序号|案例)$", re.I)
+
+
+def _strip_markup(cell: str) -> str:
+    """Emphasis around a value: **0.91**, __0.91__, `0.91`, $0.91$."""
+    return re.sub(r"\*\*|__|`|\$", "", cell).strip()
+
+
 def _first_number(cell: str) -> tuple[Decimal, int] | None:
-    m = re.match(r"^\s*([-−+]?\d+(?:\.\d+)?)\s*%?(?:\s*\[.*\])?\s*$", cell.replace(",", ""))
+    m = re.match(r"^\s*([-−+]?\d+(?:\.\d+)?)\s*%?\s*(?:±\s*\d+(?:\.\d+)?\s*%?)?(?:\s*\[.*\])?\s*$",
+                 _strip_markup(cell).replace(",", ""))
     if not m:
         return None
     return parse_number(m[1].replace("−", "-"))
@@ -284,7 +303,7 @@ def _tex_cells(row: str) -> list[str]:
 
 def _tex_clean(cell: str) -> str:
     c = re.sub(r"\\(textbf|textit|emph|mathrm|text)\{([^}]*)\}", r"\2", cell)
-    c = c.replace("\\%", "%").replace("$", "").replace("\\", "")
+    c = c.replace("\\pm", "±").replace("\\%", "%").replace("$", "").replace("\\", "")
     return re.sub(r"\s+", " ", c).strip()
 
 

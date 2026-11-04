@@ -46,12 +46,19 @@ class Harness:
     def table(self, name: str) -> list[Claim]:
         return [c for c in self.claims if c.context["table"] == name]
 
+    def _infer_rest(self, table_claims: list[Claim]) -> None:
+        ch = self.checker
+        ch.derived = locate.infer_derived_columns(table_claims, self.index, ch.col_maps)
+        for key in ch.derived:
+            ch.col_maps.pop(key, None)
+        ch.aggregates = locate.infer_aggregate_columns(table_claims, self.index, ch.col_maps)
+
     def status(self, table_claims: list[Claim], target: Claim) -> str:
         """Run the real column inference and the real check on a (possibly mutated) table."""
         ch = self.checker
         ch.findings = []
         ch.col_maps = locate.infer_column_maps(table_claims, self.index)
-        ch.derived = locate.infer_derived_columns(table_claims, self.index, ch.col_maps)
+        self._infer_rest(table_claims)
         ch.check_table_value(target)
         return ch.findings[-1].status
 
@@ -59,7 +66,7 @@ class Harness:
         ch = self.checker
         ch.findings = []
         ch.col_maps = locate.infer_column_maps(table_claims, self.index)
-        ch.derived = locate.infer_derived_columns(table_claims, self.index, ch.col_maps)
+        self._infer_rest(table_claims)
         out = {}
         for c in table_claims:
             ch.check_table_value(c)
@@ -75,8 +82,12 @@ class Harness:
 
 def _alter_source(h: Harness, table: list[Claim], c: Claim) -> tuple[locate.Entry, float] | None:
     """Change the stored result behind this cell by 10%. Returns what to restore, or None if nothing maps to it."""
+    key = (c.context["table"], c.context["col"])
     h.checker.col_maps = locate.infer_column_maps(table, h.index)
-    m = h.checker.col_maps.get((c.context["table"], c.context["col"]))
+    h._infer_rest(table)
+    derived = h.checker.derived.get(key)
+    # Alter the value this cell is actually checked against, not a free-text copy that was set aside.
+    m = derived["source"] if derived else h.checker.col_maps.get(key)
     e = locate.mapped_entry(h.index, m, locate.claim_tokens(c)) if m else None
     if e is None or e.value == 0:
         return None

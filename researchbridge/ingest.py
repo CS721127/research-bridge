@@ -25,7 +25,7 @@ KINDS = {
 BINARY = {".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".zip", ".tar", ".gz", ".npy", ".npz", ".pkl", ".png",
           ".jpg", ".jpeg", ".gif", ".parquet", ".arrow", ".h5"}
 MAX_PARSE_BYTES = 20 * 1024 * 1024
-SKIP_DIRS = {".git", "__pycache__", ".ipynb_checkpoints", ".venv", "node_modules", ".researchbridge"}
+SKIP_DIRS = {".git", "__pycache__", ".ipynb_checkpoints", ".venv", "node_modules", ".researchbridge", ".fieldnotes"}
 SKIP_FILES = {".DS_Store", "Thumbs.db", "desktop.ini"}  # OS metadata, never research evidence
 
 

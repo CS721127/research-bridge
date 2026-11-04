@@ -184,13 +184,13 @@ def test_latex_table_with_groups_and_scaled_column(tmp_path: Path) -> None:
     assert found and all(f.status == VERIFIED for f in found)
 
 
-def test_whole_column_swap_is_a_documented_limit(tmp_path: Path) -> None:
-    """The mapping is inferred from values, so it follows a swap. Reading the header is out of scope for rules."""
-    _w(tmp_path / "r.json", {"methods": {"alpha": {"precision": 0.91, "recall": 0.72},
-                                         "beta": {"precision": 0.83, "recall": 0.64}}})
-    _w(tmp_path / "report.md", table(["方法", "precision", "recall"], [["alpha", "0.72", "0.91"], ["beta", "0.64", "0.83"]]))
+def test_swap_of_columns_outside_the_vocabulary_is_a_documented_limit(tmp_path: Path) -> None:
+    """The mapping follows the values and the vocabulary knows neither name, so nothing can catch this."""
+    _w(tmp_path / "r.json", {"methods": {"alpha": {"style_gain": 0.91, "content_cost": 0.72},
+                                         "beta": {"style_gain": 0.83, "content_cost": 0.64}}})
+    _w(tmp_path / "report.md", table(["方法", "风格增益", "内容代价"], [["alpha", "0.72", "0.91"], ["beta", "0.64", "0.83"]]))
     _, ch = check(tmp_path)
-    assert status_of(ch, "alpha", "precision") == VERIFIED  # if this ever fails, update the limit in the report text
+    assert status_of(ch, "alpha", "风格增益") == VERIFIED  # if this ever fails, update the limit in the report text
     rep = rpt.build(tmp_path, ingest(tmp_path), {}, [], [], [], [], {}, ["report.md"])
     assert "两列整体互换" in rpt.render_md(rep)
 
@@ -252,3 +252,336 @@ def test_zeros_do_not_establish_a_mapping(tmp_path: Path) -> None:
     _w(tmp_path / "report.md", table(["方法", "差值"], [["alpha", "0.00"], ["beta", "0.00"]]))
     _, ch = check(tmp_path)
     assert not ch.col_maps
+
+
+# ---------------------------------------------------------------- false matches found on held-out data
+
+
+def test_integer_cell_needs_an_exact_match(tmp_path: Path) -> None:
+    """3.37 rounds to 3, but a rating of 3 is not evidence of a ratio of 3.37."""
+    _w(tmp_path / "r.json", {"pairs": {"alpha": {"ratio": 3.37}, "beta": {"ratio": 4.21}, "gamma": {"ratio": 2.18}}})
+    _w(tmp_path / "report.md", table(["条目", "评分"], [["alpha", 3], ["beta", 4], ["gamma", 2]]))
+    _, ch = check(tmp_path)
+    assert not ch.col_maps
+    assert status_of(ch, "alpha", "评分") == INSUFFICIENT
+
+
+def test_rating_sheet_with_a_shared_row_prefix(tmp_path: Path) -> None:
+    """Every row shares "P01", other reviewers' sheets share the schema, and noisy ratios sit nearby."""
+    head = "item,style,content\n"
+    mine = "".join(f"P01-c{i},{s},{c}\n" for i, (s, c) in enumerate(((4, 3), (5, 2), (3, 4), (2, 5), (4, 4), (1, 3)), 1))
+    other = "".join(f"P01-c{i},{s},{c}\n" for i, (s, c) in enumerate(((2, 5), (1, 3), (5, 1), (4, 2), (3, 2), (5, 4)), 1))
+    _w(tmp_path / "reviews" / "mine.csv", head + mine)
+    _w(tmp_path / "reviews" / "other.csv", head + other)
+    _w(tmp_path / "diag.json", {f"P01-c{i}": {"seam": v} for i, v in enumerate((4.2, 5.1, 3.3, 2.4, 4.4, 1.2), 1)})
+    rows = [[f"P01-c{i}", s, c] for i, (s, c) in enumerate(((4, 3), (5, 2), (3, 4), (2, 5), (4, 4), (1, 3)), 1)]
+    _w(tmp_path / "report.md", table(["条目", "风格", "内容"], rows))
+    _, ch = check(tmp_path)
+    assert {f.status for f in ch.findings if f.check == "table_value"} == {VERIFIED}
+    assert all(m["path"] == "reviews/mine.csv" for m in ch.col_maps.values())
+
+
+def test_half_of_the_rows_can_map_a_column(tmp_path: Path) -> None:
+    """Two rows swapped out of four: the wrong cells must show up, and the right ones must still verify."""
+    _w(tmp_path / "r.json", {"methods": {"alpha": {"f1": 0.71}, "beta": {"f1": 0.83}, "gamma": {"f1": 0.65}, "delta": {"f1": 0.77}}})
+    _w(tmp_path / "report.md", table(["方法", "F1"], [["alpha", "0.83"], ["beta", "0.71"], ["gamma", "0.65"], ["delta", "0.77"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "alpha", "F1") == CONFLICTING
+    assert status_of(ch, "gamma", "F1") == VERIFIED
+
+
+# ---------------------------------------------------------------- cell parsing
+
+
+def test_numbered_rows_keep_their_number_in_the_label(tmp_path: Path) -> None:
+    _w(tmp_path / "r.json", {"cases": {"animal": {"gain": 0.21}, "human": {"gain": 0.34}}})
+    _w(tmp_path / "report.md", table(["编号", "类别", "收益"], [["1", "animal", "0.21"], ["2", "human", "0.34"]]))
+    claims, ch = check(tmp_path)
+    assert {c.context["row"] for c in claims} == {"1 animal", "2 human"}
+    assert status_of(ch, "1 animal", "收益") == VERIFIED
+
+
+def test_bold_cell_is_a_number_not_part_of_the_row_name(tmp_path: Path) -> None:
+    _w(tmp_path / "r.json", {"methods": {"alpha": {"f1": 0.912}, "beta": {"f1": 0.854}}})
+    _w(tmp_path / "report.md", table(["方法", "F1"], [["alpha", "**0.912**"], ["beta", "0.854"]]))
+    claims, ch = check(tmp_path)
+    assert {c.context["row"] for c in claims} == {"alpha", "beta"}
+    assert status_of(ch, "alpha", "F1") == VERIFIED
+
+
+def test_percent_in_the_cell_counts_as_percent(tmp_path: Path) -> None:
+    _w(tmp_path / "r.json", {"methods": {"alpha": {"acc": 0.8531}, "beta": {"acc": 0.9102}}})
+    _w(tmp_path / "report.md", table(["方法", "准确率"], [["alpha", "85.31%"], ["beta", "91.02%"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "alpha", "准确率") == VERIFIED
+
+
+def test_latex_claim_cites_the_line_of_its_own_row(tmp_path: Path) -> None:
+    """Rule lines before the first data row used to shift its location by one."""
+    _w(tmp_path / "r.json", {"methods": {"alpha": {"f1": 0.912}, "beta": {"f1": 0.854}}})
+    lines = [r"\begin{tabular}{lc}", r"\toprule", r"Method & F1 \\", r"\midrule", r"alpha & 0.912 \\", r"beta & 0.854 \\", r"\end{tabular}", ""]
+    _w(tmp_path / "paper.tex", "\n".join(lines))
+    claims, _ = check(tmp_path, "paper.tex")
+    assert {c.context["row"]: c.locator.line for c in claims} == {"alpha": 5, "beta": 6}
+
+
+def test_formatter_rounding_ties_are_not_conflicts(tmp_path: Path) -> None:
+    _w(tmp_path / "r.json", {"methods": {"alpha": {"err": 0.125}, "beta": {"err": 0.375}, "gamma": {"err": 0.625}}})
+    _w(tmp_path / "report.md", table(["方法", "误差"], [["alpha", f"{0.125:.2f}"], ["beta", f"{0.375:.2f}"], ["gamma", f"{0.625:.2f}"]]))
+    _, ch = check(tmp_path)
+    assert {f.status for f in ch.findings if f.check == "table_value"} == {VERIFIED}
+
+
+# ---------------------------------------------------------------- means nothing stores
+
+
+def seeds_project(tmp_path: Path, beta: str = "0.72 ± 0.02") -> Path:
+    for seed, (a, b, c) in {1: (0.80, 0.70, 0.60), 2: (0.82, 0.72, 0.62), 3: (0.84, 0.74, 0.64)}.items():
+        _w(tmp_path / f"seed_{seed}.json", {"methods": {"alpha": {"f1": a}, "beta": {"f1": b}, "gamma": {"f1": c}}})
+    _w(tmp_path / "report.md", table(["方法", "F1"], [["alpha", "0.82 ± 0.02"], ["beta", beta], ["gamma", "0.62 ± 0.02"]]))
+    return tmp_path
+
+
+def test_mean_and_spread_are_recomputed_from_the_seeds(tmp_path: Path) -> None:
+    _, ch = check(seeds_project(tmp_path))
+    assert status_of(ch, "beta", "F1") == VERIFIED
+
+
+def test_wrong_mean_is_a_conflict(tmp_path: Path) -> None:
+    _, ch = check(seeds_project(tmp_path, beta="0.75 ± 0.02"))
+    assert status_of(ch, "beta", "F1") == CONFLICTING
+
+
+def test_right_mean_with_a_wrong_spread_is_a_conflict(tmp_path: Path) -> None:
+    _, ch = check(seeds_project(tmp_path, beta="0.72 ± 0.09"))
+    assert status_of(ch, "beta", "F1") == CONFLICTING
+
+
+def test_mean_is_not_tried_unless_the_report_says_it_is_one(tmp_path: Path) -> None:
+    """Without ± or "mean", a value that happens to equal the average of some records is not evidence."""
+    for seed, v in {1: 0.80, 2: 0.84}.items():
+        _w(tmp_path / f"seed_{seed}.json", {"methods": {"alpha": {"f1": v}, "beta": {"f1": v - 0.1}}})
+    _w(tmp_path / "report.md", table(["方法", "F1"], [["alpha", "0.82"], ["beta", "0.72"]]))
+    _, ch = check(tmp_path)
+    assert not ch.aggregates
+    assert status_of(ch, "alpha", "F1") == INSUFFICIENT
+
+
+# ---------------------------------------------------------------- free-text sources
+
+
+def test_yaml_values_verify_a_config_table(tmp_path: Path) -> None:
+    _w(tmp_path / "config.yaml", "learning_rate: 0.0003\nbatch_size: 64\nweight_decay: 0.01\n")
+    _w(tmp_path / "report.md", table(["超参数", "取值"], [["learning_rate", "0.0003"], ["batch_size", "64"], ["weight_decay", "0.01"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "batch_size", "取值") == VERIFIED
+
+
+def test_log_file_named_after_the_row(tmp_path: Path) -> None:
+    for name, acc in (("alpha", 0.9123), ("beta", 0.8877)):
+        _w(tmp_path / "logs" / f"{name}.log", f"epoch 10 done\nfinal test_acc={acc}\n")
+    _w(tmp_path / "report.md", table(["方法", "测试准确率"], [["alpha", "0.9123"], ["beta", "0.9999"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "alpha", "测试准确率") == INSUFFICIENT  # one row cannot establish the column
+    _w(tmp_path / "report.md", table(["方法", "测试准确率"], [["alpha", "0.9123"], ["beta", "0.8877"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "beta", "测试准确率") == VERIFIED
+    f = next(f for f in ch.findings if f.check == "table_value" and "beta" in f.facts[0])
+    assert any(e.locator.path == "logs/beta.log" and e.locator.line == 2 for e in f.evidence)
+
+
+def pdf_project(tmp_path: Path, shown: str = "25.85") -> dict:
+    """pypdf has no text writer, so the extracted pages are supplied the way ingest would produce them."""
+    from researchbridge.ingest import Parsed
+    from researchbridge.model import Artifact
+
+    _w(tmp_path / "report.md", table(["方法", "收益"], [["Uniform", shown], ["ROI", "48.83"], ["Edge", "27.02"]]))
+    files = ingest(tmp_path)
+    page = "Table I\nUniform 25.85 [22.26, 29.41] 100.00\nROI 48.83 [43.13, 54.50] 100.00\nEdge 27.02 [24.00, 30.10] 43.23\n"
+    files["paper.pdf"] = Parsed(Artifact("paper.pdf", "pdf", 9 * 1024 * 1024, "", "0" * 64, "parsed"), data=["unrelated", "", "", page])
+    return files
+
+
+def test_pdf_table_maps_by_position_and_cites_the_page(tmp_path: Path) -> None:
+    files = pdf_project(tmp_path)
+    claims, _ = extract(files, ["report.md"])
+    ch = run_checks(files, {}, claims, {}, tmp_path)
+    assert status_of(ch, "ROI", "收益") == VERIFIED
+    f = next(f for f in ch.findings if f.check == "table_value" and "ROI" in f.facts[0])
+    assert any(e.locator.path == "paper.pdf" and e.locator.page == 4 for e in f.evidence)
+
+
+def test_wrong_number_against_a_pdf_table_is_a_conflict(tmp_path: Path) -> None:
+    files = pdf_project(tmp_path, shown="28.35")
+    claims, _ = extract(files, ["report.md"])
+    ch = run_checks(files, {}, claims, {}, tmp_path)
+    assert status_of(ch, "Uniform", "收益") == CONFLICTING
+
+
+def test_project_tool_metadata_is_not_evidence(tmp_path: Path) -> None:
+    _w(tmp_path / ".fieldnotes" / "project.json", {"methods": {"alpha": {"f1": 0.71}, "beta": {"f1": 0.83}}})
+    _w(tmp_path / "report.md", table(["方法", "F1"], [["alpha", "0.71"], ["beta", "0.83"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "alpha", "F1") == INSUFFICIENT
+
+
+# ---------------------------------------------------------------- what the record itself says
+
+
+def test_value_from_a_failed_run_is_not_final(tmp_path: Path) -> None:
+    _w(tmp_path / "r.json", {"runs": [{"method": "alpha", "status": "completed", "f1": 0.81}, {"method": "beta", "status": "failed", "f1": 0.52},
+                                      {"method": "gamma", "status": "completed", "f1": 0.74}]})
+    _w(tmp_path / "report.md", table(["方法", "F1"], [["alpha", "0.81"], ["beta", "0.52"], ["gamma", "0.74"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "beta", "F1") == INSUFFICIENT
+    assert status_of(ch, "alpha", "F1") == VERIFIED
+
+
+def test_stored_metric_must_follow_from_its_counts(tmp_path: Path) -> None:
+    _w(tmp_path / "r.json", {"methods": {"alpha": {"tp": 80, "fp": 20, "fn": 20, "f1": 0.8}, "beta": {"tp": 60, "fp": 40, "fn": 40, "f1": 0.75},
+                                         "gamma": {"tp": 90, "fp": 10, "fn": 10, "f1": 90.0}}})
+    _w(tmp_path / "report.md", table(["方法", "F1"], [["alpha", "0.80"], ["beta", "0.75"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "beta", "F1") == CONFLICTING
+    assert status_of(ch, "alpha", "F1") == VERIFIED
+
+
+def test_summary_is_checked_against_per_row_raw_files(tmp_path: Path) -> None:
+    _w(tmp_path / "summary.json", {"methods": {"alpha": {"f1": 0.71}, "beta": {"f1": 0.83}, "gamma": {"f1": 0.65}}})
+    for k, v in (("alpha", 0.71), ("beta", 0.79), ("gamma", 0.65)):
+        _w(tmp_path / "raw" / k / "metrics.json", {"f1": v})
+    _w(tmp_path / "report.md", table(["方法", "F1"], [["alpha", "0.71"], ["beta", "0.83"], ["gamma", "0.65"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "beta", "F1") == CONFLICTING
+    assert status_of(ch, "gamma", "F1") == VERIFIED
+
+
+# ---------------------------------------------------------------- column header against the mapped location
+
+
+def test_header_says_test_but_values_are_validation(tmp_path: Path) -> None:
+    _w(tmp_path / "r.json", {"validation": {"alpha": {"f1": 0.84}, "beta": {"f1": 0.79}}, "test": {"alpha": {"f1": 0.77}, "beta": {"f1": 0.72}}})
+    _w(tmp_path / "report.md", table(["方法", "测试集 F1"], [["alpha", "0.84"], ["beta", "0.79"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "alpha", "测试集 F1") == CONFLICTING
+
+
+def test_precision_and_recall_columns_swapped(tmp_path: Path) -> None:
+    _w(tmp_path / "r.json", {"methods": {"alpha": {"precision": 0.91, "recall": 0.72}, "beta": {"precision": 0.83, "recall": 0.64}}})
+    _w(tmp_path / "report.md", table(["方法", "precision", "recall"], [["alpha", "0.72", "0.91"], ["beta", "0.64", "0.83"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "alpha", "precision") == CONFLICTING
+
+
+def test_metric_column_found_in_a_hyperparameter_is_not_evidence(tmp_path: Path) -> None:
+    _w(tmp_path / "c.json", {"train": {"momentum": 0.9}, "val": {"momentum": 0.85}})
+    _w(tmp_path / "report.md", table(["划分", "准确率"], [["train", "0.90"], ["val", "0.85"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "train", "准确率") == INSUFFICIENT
+
+
+def test_folder_names_do_not_count_as_the_split(tmp_path: Path) -> None:
+    """A run folder called train_010 can hold test results."""
+    _w(tmp_path / "train_010" / "metrics.json", {"methods": {"alpha": {"test_f1": 0.77}, "beta": {"test_f1": 0.72}}})
+    _w(tmp_path / "report.md", table(["方法", "测试集 F1"], [["alpha", "0.77"], ["beta", "0.72"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "alpha", "测试集 F1") == VERIFIED
+
+
+def test_unknown_words_can_never_cause_a_meaning_finding() -> None:
+    from researchbridge.locate import meaning_mismatch
+
+    assert meaning_mismatch("风格增益", "summary /methods/*/style_gain") is None
+    assert meaning_mismatch("F1", "summary /methods/*/score") is None
+    assert meaning_mismatch("风格增益", "summary /validation/*/gain") is None
+    assert meaning_mismatch("校准后风险 MAE", "results /signals/*/calibrated_test_risk/mae") is None
+
+
+def test_stored_mean_is_used_directly_and_its_spread_is_compared(tmp_path: Path) -> None:
+    """A record with its own mean and std needs no recomputing, but the reported spread still has to match."""
+    _w(tmp_path / "r.json", {"methods": {"alpha": {"f1": {"mean": 0.82, "std": 0.02}}, "beta": {"f1": {"mean": 0.72, "std": 0.03}}}})
+    _w(tmp_path / "report.md", table(["方法", "F1"], [["alpha", "0.82 ± 0.02"], ["beta", "0.72 ± 0.09"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "alpha", "F1") == VERIFIED
+    assert status_of(ch, "beta", "F1") == CONFLICTING
+
+
+# ---------------------------------------------------------------- free text is weak evidence
+
+
+def results_with_a_prose_copy(tmp_path: Path) -> Path:
+    _w(tmp_path / "summary.json", {"methods": {"alpha": {"gain": 0.2585}, "beta": {"gain": 0.4883}, "gamma": {"gain": 0.6316}, "delta": {"gain": 0.2702}}})
+    _w(tmp_path / "paper.txt", "alpha 25.85 gain\nbeta 48.83 gain\ngamma 63.16 gain\ndelta 70.31 gain\n"
+                               "Overall alpha, beta, gamma and delta reached 70.31 and 0.31 in the follow-up.\n")
+    _w(tmp_path / "report.md", table(["方法", "收益%"], [["alpha", "25.85"], ["beta", "48.83"], ["gamma", "63.16"], ["delta", "27.02"]]))
+    return tmp_path
+
+
+def test_free_text_never_contradicts_a_structured_result(tmp_path: Path) -> None:
+    """paper.txt agrees on three rows and says 70.31 for delta. summary.json agrees with the report on all four."""
+    _, ch = check(results_with_a_prose_copy(tmp_path))
+    assert list(ch.col_maps.values())[0]["path"] == "summary.json"
+    assert {f.status for f in ch.findings if f.check == "table_value"} == {VERIFIED}
+
+
+def test_structured_source_wins_even_with_fewer_rows_than_text(tmp_path: Path) -> None:
+    _w(tmp_path / "summary.json", {"methods": {"alpha": {"gain": 0.11}, "beta": {"gain": 0.22}, "gamma": {"gain": 0.39}}})
+    _w(tmp_path / "paper.txt", "alpha 0.11\nbeta 0.22\ngamma 0.33\n")
+    _w(tmp_path / "report.md", table(["方法", "收益"], [["alpha", "0.11"], ["beta", "0.22"], ["gamma", "0.33"]]))
+    _, ch = check(tmp_path)
+    assert list(ch.col_maps.values())[0]["path"] == "summary.json"
+    assert status_of(ch, "gamma", "收益") == CONFLICTING
+
+
+def test_a_sentence_about_many_rows_is_not_a_record_of_one(tmp_path: Path) -> None:
+    _w(tmp_path / "notes.txt", "alpha and beta reached 0.71 and 0.83 respectively.\nalpha and beta reached 0.72 and 0.84 later.\n")
+    _w(tmp_path / "report.md", table(["方法", "收益"], [["alpha", "0.71"], ["beta", "0.83"]]))
+    _, ch = check(tmp_path)
+    assert not ch.col_maps
+    assert status_of(ch, "alpha", "收益") == INSUFFICIENT
+
+
+def test_recomputing_a_derived_column_beats_a_free_text_copy(tmp_path: Path) -> None:
+    gains = {"uniform": 0.653233, "random": 0.434662, "edge": 0.2305}
+    _w(tmp_path / "r.json", {"methods": {k: {"gain": v} for k, v in gains.items()}})
+    _w(tmp_path / "paper.txt", "random 43.47 -21.86\nedge 23.05 -42.27\nuniform 65.32 0.00\n")
+    _w(tmp_path / "report.md", table(["方法", "增益%", "相对uniform差"], [["uniform", "65.32", "+0.00"], ["random", "43.47", "-21.86"], ["edge", "23.05", "-42.27"]]))
+    _, ch = check(tmp_path)
+    assert ch.derived
+    assert status_of(ch, "random", "相对uniform差") == VERIFIED
+
+
+def test_scattered_numbers_in_a_paper_do_not_verify_a_defaults_table(tmp_path: Path) -> None:
+    """Each row name turns up on some line with a matching first number, but two of four rows is no table."""
+    _w(tmp_path / "paper.txt", "images were resized so the max side is 256 pixels\nthe tv weight of 0.08 was kept fixed\nnothing about the others\n")
+    _w(tmp_path / "report.md", table(["参数", "默认值"], [["max-side", "256"], ["grid", "24"], ["budget", "0.5"], ["tv-weight", "0.08"]]))
+    _, ch = check(tmp_path)
+    assert not ch.col_maps
+    assert status_of(ch, "max-side", "默认值") == INSUFFICIENT
+
+
+def test_row_name_after_the_number_does_not_count(tmp_path: Path) -> None:
+    _w(tmp_path / "notes.txt", "0.71 was reached by alpha\n0.83 was reached by beta\n0.65 was reached by gamma\n")
+    _w(tmp_path / "report.md", table(["方法", "收益"], [["alpha", "0.71"], ["beta", "0.83"], ["gamma", "0.65"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "alpha", "收益") == INSUFFICIENT
+
+
+def test_file_name_words_do_not_make_every_line_about_another_row(tmp_path: Path) -> None:
+    """"local" names the E-local row and also appears in the file name; the file still holds the Uniform row."""
+    _w(tmp_path / "when_local_budgets.txt", "Uniform 25.85 100.00\nROI 48.83 100.00\nE-local 27.02 43.23\n")
+    _w(tmp_path / "report.md", table(["方法", "收益"], [["Uniform", "25.85"], ["ROI", "48.83"], ["E-local", "27.02"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "Uniform", "收益") == VERIFIED
+    assert status_of(ch, "E-local", "收益") == VERIFIED
+
+
+def test_large_integers_can_show_a_second_record(tmp_path: Path) -> None:
+    """Parameter counts stored twice under different names, disagreeing on one row: 1346 is no coincidence."""
+    params = {"image": 1314, "feature": 1346, "attention": 1422, "combined": 1698}
+    _w(tmp_path / "training.json", {"training": {k: {"parameters": v} for k, v in params.items()}})
+    _w(tmp_path / "models.json", {"models": {k: {"n_params": (1999 if k == "feature" else v)} for k, v in params.items()}})
+    _w(tmp_path / "report.md", table(["输入", "参数数"], [[k, v] for k, v in params.items()]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "feature", "参数数") == CONFLICTING
+    assert status_of(ch, "image", "参数数") == VERIFIED

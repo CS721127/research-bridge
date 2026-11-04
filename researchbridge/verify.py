@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import statistics
 import zipfile
 from collections import Counter
 from decimal import ROUND_HALF_UP, Decimal
@@ -22,6 +23,7 @@ from .ingest import Parsed
 from .model import (CONFLICTING, INSUFFICIENT, NOT_CHECKED, STATUS_ZH, VERIFIED, Claim, Evidence, Finding, Locator,
                     Run, ToolExecution)
 from . import locate
+from .claims import parse_number
 from .resolve import basename
 
 COMPARABLE_KEYS = ("model", "revision", "script_sha256", "protocol", "seed", "inference_precision", "generation_settings")
@@ -51,6 +53,7 @@ class Checker:
         self.index: locate.Index | None = None
         self.col_maps: dict[tuple[str, int], dict[str, Any]] = {}
         self.derived: dict[tuple[str, int], dict[str, Any]] = {}
+        self.aggregates: dict[tuple[str, int], dict[str, Any]] = {}
         self.plan = self._find_plan()
 
     # ------------------------------------------------------------ helpers
@@ -202,6 +205,11 @@ class Checker:
                                      lambda: locate.infer_derived_columns(tables, self.index, self.col_maps),
                                      record=lambda ds: {f"{t}:{c}": {k: v for k, v in d.items() if k != "source"}
                                                         for (t, c), d in ds.items()}) or {}
+            for key in self.derived:  # recomputing from stored results beats a position in free text
+                self.col_maps.pop(key, None)
+            self.aggregates = self.tool("infer_aggregate_columns", {"claims": len(tables)},
+                                        lambda: locate.infer_aggregate_columns(tables, self.index, self.col_maps),
+                                        record=lambda xs: {f"{t}:{c}": x for (t, c), x in xs.items()}) or {}
         for c in claims:
             if c.kind == "excluded":
                 self.excluded.add(float(c.context["fraction"]))
@@ -297,6 +305,9 @@ class Checker:
         claim_ev = Evidence(c.locator, c.display)
         if self.index is None:
             return self.add(c, "table_value", INSUFFICIENT, [f"报告写 {label}", "没有可检索的结构化结果文件"], evidence=[claim_ev])
+        a = self.aggregates.get((ctx["table"], ctx["col"]))
+        if a:  # the report says this is an aggregate, so a single run that equals it is not its source
+            return self.check_aggregate_cell(c, a, label, claim_ev)
         m = self.col_maps.get((ctx["table"], ctx["col"]))
         if m:
             target, places = locate.scaled_target(c.value, c.places, m["scale"])
@@ -321,8 +332,27 @@ class Checker:
             e = best[0]
             ok = locate._rounds_to(e.value, target, places)
             facts = [f"报告写 {label}", mapping, f"{e.path}#{e.pointer} = {e.value:.6g}（按报告精度 {'一致' if ok else '不一致'}）"]
-            ev = [claim_ev, self.ev(e.path, e.value, pointer=e.pointer)]
+            ev = [claim_ev, self._entry_ev(e)]
             if ok:
+                mismatch = locate.meaning_mismatch(c.context["column"], f"{PurePosixPath(e.path).stem} {m['template']}")
+                if mismatch:
+                    if mismatch[0] == "超参数":
+                        return self.add(c, "table_value", INSUFFICIENT, facts + [mismatch[1]],
+                                        "数值和行标签都相符，但找到的是另一种量，不能作为这一列的证据。", "补充这一列的结果记录", ev)
+                    return self.add(c, "table_value", CONFLICTING, facts + [mismatch[1]],
+                                    f"数值与结果文件相符，但{mismatch[0]}对不上：报告可能把一种结果写成了另一种。", "核对这一列的含义", ev, needs_review=True)
+                spread = locate.stored_spread_disagrees(e, ctx["std"], m["scale"]) if ctx.get("std") else None
+                if spread:
+                    return self.add(c, "table_value", CONFLICTING, facts + [f"报告写 ± {ctx['std']}，同一记录的 {spread[0]} = {spread[1]:.6g}"],
+                                    "均值相符，但报告写的波动范围与记录不一致。", "核对波动范围的计算方式", ev)
+                problem = locate.record_problem(e)
+                if problem:
+                    return self.add(c, "table_value", INSUFFICIENT, facts + [f"同一记录写明 {problem}"],
+                                    "数值与记录相符，但这条记录表明运行没有正常完成，不能作为最终结果。", "确认这个数值的来源，或补充完成的运行", ev)
+                wrong = locate.counts_disagree(e)
+                if wrong:
+                    return self.add(c, "table_value", CONFLICTING, facts + [f"同一记录的 TP/FP/FN 给出 {wrong[0]} = {wrong[1]:.6g}"],
+                                    "报告与记录相符，但记录中的指标与它自己的计数矛盾。", "核对这条记录是怎么生成的", ev)
                 other = self._disagreeing_copy(c, m, ctoks)
                 if other:
                     a, _ = other
@@ -333,7 +363,7 @@ class Checker:
                                     "项目中有两处记录在这一行不同，报告与其中一处相符。仅凭文件无法判断它们是同一结果的两份副本，"
                                     "还是不同次运行；修改时间只作参考。",
                                     "确认哪一处是报告依据：如为旧运行，用 decide --ack --status verified 记录；如应一致，检查结果文件",
-                                    ev + [self.ev(a.path, a.value, pointer=a.pointer)], needs_review=True)
+                                    ev + [self._entry_ev(a)], needs_review=True)
                 return self.add(c, "table_value", VERIFIED, facts,
                                 "报告数值与结果文件一致；列的对应关系由多行数值一致推断，没有核对列的文字含义。", evidence=ev)
             return self.add(c, "table_value", CONFLICTING, facts,
@@ -354,6 +384,33 @@ class Checker:
                             "没有可靠的结构化来源。", "补充该数值的结果文件或在报告中注明来源", [claim_ev])
         self.add(c, "table_value", INSUFFICIENT, [f"报告写 {label}", f"在 {self.index.files} 个结构化结果文件中没有找到该数值"],
                  "该数值没有可定位的结构化来源（可能在笔记本输出、日志或未保存的计算中）。", "补充来源", [claim_ev])
+
+    def _entry_ev(self, e: locate.Entry) -> Evidence:
+        return self.ev(e.path, e.value, pointer=e.pointer, page=e.page, line=e.line, cell=e.cell)
+
+    def check_aggregate_cell(self, c: Claim, a: dict[str, Any], label: str, claim_ev: Evidence) -> None:
+        """A mean, optionally with a spread, that no file stores: recompute it from the records it summarises."""
+        es = locate.aggregate_entries(self.index, a, c)
+        rule = f"列“{c.metric}”按 {a['support']}/{a['rows']} 行的数值推断为多条记录的均值（{a['group'][0]} 中的 {a['group'][1]}）"
+        if not es:
+            return self.add(c, "table_value", INSUFFICIENT, [f"报告写 {label}", rule, "该行没有可汇总的记录"],
+                            "无法重新计算这一格。", "确认该行对应的结果记录", [claim_ev])
+        values = [e.value for e in es]
+        mean = statistics.fmean(values)
+        target, places = locate.scaled_target(c.value, c.places, a["scale"])
+        ok = locate._rounds_to(mean, target, places)
+        facts = [f"报告写 {label}", rule, f"{len(values)} 条记录的均值 = {mean:.6g}（按报告精度 {'一致' if ok else '不一致'}）"]
+        shown = c.context.get("std")
+        if ok and shown:
+            parsed = parse_number(shown)
+            spread = [statistics.stdev(values), statistics.pstdev(values)]
+            std_target, std_places = locate.scaled_target(parsed[0], parsed[1], a["scale"])
+            ok = any(locate._rounds_to(s, std_target, std_places) for s in spread)
+            facts.append(f"样本标准差 {spread[0]:.6g}，总体标准差 {spread[1]:.6g}，报告写 ± {shown}（{'一致' if ok else '不一致'}）")
+        ev = [claim_ev] + [self._entry_ev(e) for e in es[:5]]
+        if ok:
+            return self.add(c, "table_value", VERIFIED, facts, "由各条记录重新计算的结果与报告一致；汇总关系由多行数值推断。", evidence=ev)
+        self.add(c, "table_value", CONFLICTING, facts, "同一列其他行符合这一计算关系，这一行不符合。", "核对该行数值", ev)
 
     def _disagreeing_copy(self, c: Claim, m: dict[str, Any], ctoks: set[str]) -> tuple[locate.Entry, str] | None:
         for alt in m.get("alternates", []):
@@ -380,7 +437,7 @@ class Checker:
         ok = locate._rounds_to(got, c.value, c.places)
         facts = [f"报告写 {label}", rule, f"用 {src['path']} 重新计算：{d['k']} × ({e.value:.6g} − {b.value:.6g}) = {got:.6g}"
                  f"（按报告精度 {'一致' if ok else '不一致'}）"]
-        ev = [claim_ev, self.ev(e.path, e.value, pointer=e.pointer), self.ev(b.path, b.value, pointer=b.pointer)]
+        ev = [claim_ev, self._entry_ev(e), self._entry_ev(b)]
         if ok:
             return self.add(c, "table_value", VERIFIED, facts, "由结果文件重新计算的差值与报告一致；计算关系由多行数值推断。", evidence=ev)
         self.add(c, "table_value", CONFLICTING, facts, "同一列其他行符合这一计算关系，这一行不符合。", "核对该行数值", ev)
