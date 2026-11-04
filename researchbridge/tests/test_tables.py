@@ -585,3 +585,136 @@ def test_large_integers_can_show_a_second_record(tmp_path: Path) -> None:
     _, ch = check(tmp_path)
     assert status_of(ch, "feature", "参数数") == CONFLICTING
     assert status_of(ch, "image", "参数数") == VERIFIED
+
+
+# ---------------------------------------------------------------- defects found by the second held-out run
+
+
+def test_latex_header_on_the_same_line_as_begin_tabular(tmp_path: Path) -> None:
+    _w(tmp_path / "r.json", {"methods": {"alpha": {"lpips": 0.912}, "beta": {"lpips": 0.854}}})
+    _w(tmp_path / "paper.tex", "\n".join([
+        r"\begin{table*}[t]\caption{x}\begin{tabular}{lr}\toprule Method & LPIPS\\\midrule", "", r"alpha & 0.912\\", "", r"beta & 0.854\\", "",
+        r"\bottomrule\end{tabular}\end{table*}", ""]))
+    claims, ch = check(tmp_path, "paper.tex")
+    assert {c.context["row"]: (c.context["column"], c.locator.line) for c in claims} == {"alpha": ("LPIPS", 3), "beta": ("LPIPS", 5)}
+    assert {f.status for f in ch.findings if f.check == "table_value"} == {VERIFIED}
+
+
+def test_tabularx_and_a_width_argument_are_parsed(tmp_path: Path) -> None:
+    _w(tmp_path / "paper.tex", "\n".join([r"\begin{tabularx}{\linewidth}{l>{\raggedleft}X}", r"\toprule", r"Method & F1\\", r"\midrule", r"alpha & 0.912\\",
+                                          r"\end{tabularx}", ""]))
+    claims, _ = check(tmp_path, "paper.tex")
+    assert [(c.context["row"], c.locator.line) for c in claims] == [("alpha", 5)]
+
+
+def compiled_paper(tmp_path: Path, shown: str = "0.71") -> dict:
+    """The .tex holds a wrong number and the PDF built from it repeats that number."""
+    from researchbridge.ingest import Parsed
+    from researchbridge.model import Artifact
+
+    _w(tmp_path / "paper" / "main.tex", "\n".join([r"\begin{tabular}{lr}", r"\toprule", r"Method & Gain\\", r"\midrule", f"alpha & {shown}\\\\",
+                                                   r"beta & 0.83\\", r"gamma & 0.65\\", r"\bottomrule", r"\end{tabular}", ""]))
+    files = ingest(tmp_path)
+    page = f"alpha {shown}\nbeta 0.83\ngamma 0.65\n"
+    files["output/pdf/paper.pdf"] = Parsed(Artifact("output/pdf/paper.pdf", "pdf", 1000, "", "0" * 64, "parsed"), data=[page])
+    files["other/copy.pdf"] = Parsed(Artifact("other/copy.pdf", "pdf", 1000, "", "1" * 64, "parsed"), data=[page])
+    return files
+
+
+def test_latex_table_cannot_verify_against_a_pdf(tmp_path: Path) -> None:
+    files = compiled_paper(tmp_path, shown="0.99")
+    claims, _ = extract(files, ["paper/main.tex"])
+    ch = run_checks(files, {}, claims, {}, tmp_path)
+    assert not ch.col_maps
+    assert status_of(ch, "alpha", "Gain") == INSUFFICIENT
+
+
+def test_markdown_report_can_cite_a_paper_but_not_its_own_output(tmp_path: Path) -> None:
+    from researchbridge.ingest import Parsed
+    from researchbridge.model import Artifact
+
+    rows = [["alpha", "0.71"], ["beta", "0.83"], ["gamma", "0.65"]]
+    _w(tmp_path / "audit.md", table(["方法", "收益"], rows))
+    page = "alpha 0.71\nbeta 0.83\ngamma 0.65\n"
+    files = ingest(tmp_path)
+    make = lambda p: Parsed(Artifact(p, "pdf", 1000, "", "0" * 64, "parsed"), data=[page])
+    for path, expected in (("assets/original_paper.pdf", VERIFIED), ("audit.pdf", INSUFFICIENT), ("build/whatever.pdf", INSUFFICIENT)):
+        scoped = {**files, path: make(path)}
+        claims, _ = extract(scoped, ["audit.md"])
+        ch = run_checks(scoped, {}, claims, {}, tmp_path)
+        assert status_of(ch, "alpha", "收益") == expected, path
+
+
+def test_verification_against_a_document_says_so(tmp_path: Path) -> None:
+    from researchbridge.ingest import Parsed
+    from researchbridge.model import Artifact
+
+    _w(tmp_path / "audit.md", table(["方法", "收益"], [["alpha", "0.71"], ["beta", "0.83"]]))
+    files = ingest(tmp_path)
+    files["assets/paper.pdf"] = Parsed(Artifact("assets/paper.pdf", "pdf", 1000, "", "0" * 64, "parsed"), data=["alpha 0.71\nbeta 0.83\n"])
+    claims, _ = extract(files, ["audit.md"])
+    ch = run_checks(files, {}, claims, {}, tmp_path)
+    f = next(f for f in ch.findings if f.check == "table_value")
+    assert any("不是运行记录" in x for x in f.facts)
+    assert any(e.role == "secondary" for e in f.evidence)
+
+
+def run_reports(tmp_path: Path) -> Path:
+    """Two runs that agree except on one row, each with its own report. Same rows, same schema."""
+    for run, delta in (("old", 0.79), ("new", 0.77)):
+        _w(tmp_path / "runs" / run / "evaluation.json", {"methods": {"alpha": {"f1": 0.71}, "beta": {"f1": 0.83}, "gamma": {"f1": 0.65}, "delta": {"f1": delta}}})
+        _w(tmp_path / "runs" / run / "report.md", table(["方法", "F1"], [["alpha", "0.71"], ["beta", "0.83"], ["gamma", "0.65"], ["delta", f"{delta:.2f}"]]))
+    return tmp_path
+
+
+def test_a_run_report_is_checked_against_its_own_run(tmp_path: Path) -> None:
+    _, ch = check(run_reports(tmp_path), "runs/old/report.md")
+    assert {f.status for f in ch.findings if f.check == "table_value"} == {VERIFIED}
+    for f in ch.findings:
+        if f.check == "table_value":
+            assert any(e.locator.path == "runs/old/evaluation.json" for e in f.evidence)
+
+
+def test_a_run_report_that_disagrees_with_its_own_run_is_a_conflict(tmp_path: Path) -> None:
+    """Matching the other run must not rescue it."""
+    run_reports(tmp_path)
+    _w(tmp_path / "runs" / "old" / "report.md", table(["方法", "F1"], [["alpha", "0.71"], ["beta", "0.83"], ["gamma", "0.65"], ["delta", "0.77"]]))
+    _, ch = check(tmp_path, "runs/old/report.md")
+    assert status_of(ch, "delta", "F1") == CONFLICTING
+
+
+def test_a_report_elsewhere_still_flags_runs_that_differ(tmp_path: Path) -> None:
+    """Nothing ties this report to either run, so the disagreement is the reader's to settle."""
+    run_reports(tmp_path)
+    _w(tmp_path / "docs" / "report.md", table(["方法", "F1"], [["alpha", "0.71"], ["beta", "0.83"], ["gamma", "0.65"], ["delta", "0.77"]]))
+    _, ch = check(tmp_path, "docs/report.md")
+    assert status_of(ch, "delta", "F1") == CONFLICTING
+    assert status_of(ch, "alpha", "F1") == VERIFIED
+
+
+def test_field_name_containing_the_row_name_stays_one_column(tmp_path: Path) -> None:
+    """For the Uniform row, vgg_delta_uniform is still the delta column."""
+    _w(tmp_path / "r.json", {"main": {k: {"vgg_delta_uniform": v} for k, v in (("uniform", 0.0), ("random", -0.2186), ("edge", -0.4227))}})
+    _w(tmp_path / "report.md", table(["方法", "差值"], [["uniform", "+0.00"], ["random", "-0.2186"], ["edge", "-0.4227"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "uniform", "差值") == VERIFIED
+
+
+def test_file_name_sharing_one_word_with_a_row_does_not_split_the_column(tmp_path: Path) -> None:
+    _w(tmp_path / "when_local_budgets.json", {"methods": {"uniform": {"gain": 0.11}, "e_local": {"gain": 0.22}, "roi": {"gain": 0.33}}})
+    _w(tmp_path / "report.md", table(["方法", "收益"], [["uniform", "0.11"], ["e_local", "0.22"], ["roi", "0.33"]]))
+    _, ch = check(tmp_path)
+    assert list(ch.col_maps.values())[0]["support"] == 3
+
+
+def test_second_record_is_compared_even_when_only_the_mapped_file_has_the_condition(tmp_path: Path) -> None:
+    """main.csv needs backbone=netx to pick a row; summary.json keeps the backbone in its path and has no such field."""
+    rows = {"alpha": (0.111, 0.511), "beta": (0.222, 0.622), "gamma": (0.333, 0.733), "delta": (0.444, 0.844)}
+    _w(tmp_path / "main.csv", "backbone,method,gain\n" + "".join(f"netx,{k},{a}\nnety,{k},{b}\n" for k, (a, b) in rows.items()))
+    summary = {"netx": {k: {"gain": (0.399 if k == "gamma" else a)} for k, (a, _) in rows.items()}, "nety": {k: {"gain": b} for k, (_, b) in rows.items()}}
+    _w(tmp_path / "summary.json", {"backbones": {b: {"methods": m} for b, m in summary.items()}})
+    _w(tmp_path / "report.md", table(["方法", "收益"], [[k, f"{a:.3f}"] for k, (a, _) in rows.items()]))
+    _, ch = check(tmp_path)
+    assert list(ch.col_maps.values())[0]["condition"] == {"backbone": "'netx'"}
+    assert status_of(ch, "gamma", "收益") == CONFLICTING
+    assert status_of(ch, "alpha", "收益") == VERIFIED

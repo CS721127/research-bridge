@@ -173,7 +173,9 @@ class Extractor:
     def latex_tables(self, path: str, lines: list[str]) -> None:
         """tabular environments: \\multicolumn group headers, the header row before \\midrule, then data rows."""
         text = "\n".join(lines)
-        for m in re.finditer(r"\\begin\{tabular\}.*?\n(.*?)\\end\{tabular\}", text, re.S):
+        # The body starts right after the column spec: the header may share a line with \\begin{tabular}.
+        begin = r"\\begin\{tabular[x*]?\}(?:\[[^\]]*\])?(?:\{(?:[^{}]|\{[^{}]*\})*\})+"
+        for m in re.finditer(begin + r"(.*?)\\end\{tabular[x*]?\}", text, re.S):
             start_line = text[:m.start(1)].count("\n") + 1
             body = m.group(1)
             rows, line_no = [], start_line

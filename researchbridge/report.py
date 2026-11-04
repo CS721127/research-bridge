@@ -86,7 +86,7 @@ def render_md(rep: dict[str, Any]) -> str:
                 "| 主张位置 | 指标 | 报告值 | 运行记录 | 原始值 | 逐篇重算 |", "|---|---|---|---|---|---|"]
         for f in metric_rows:
             c = claims[f["claim_id"]]
-            prim = next((e for e in f["evidence"] if e["role"] == "primary" and e["locator"]["pointer"]), None)
+            prim = next((e for e in f["evidence"] if e["role"] in ("primary", "secondary") and e["locator"]["pointer"]), None)
             rec = next((e for e in f["evidence"] if e["role"] == "recomputed"), None)
             name = f"{c['context']['row']} · {c['metric']}" if c["kind"] == "table_value" else c["metric"]
             out.append(f"| {_loc(c['locator'])} | {name} | {c.get('display') or f['evidence'][0]['value']} | "

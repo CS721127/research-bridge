@@ -61,7 +61,7 @@ def default_reports(files: dict, runs: dict | None = None) -> list[str]:
         if p.artifact.kind == "markdown":
             return str(PurePosixPath(rel).parent) in folders or in_docs
         # LaTeX: only files that hold tables (paper prose is not mined)
-        return p.artifact.kind == "latex" and in_docs and any("\\begin{tabular}" in l for l in p.lines)
+        return p.artifact.kind == "latex" and in_docs and any("\\begin{tabular" in l for l in p.lines)
 
     return sorted(rel for rel, p in files.items() if is_report(rel, p))
 

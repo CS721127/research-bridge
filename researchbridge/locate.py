@@ -24,6 +24,8 @@ MAX_LABEL_CHARS = 32  # a short string beside a number names the record; a long 
 MAX_TEXT_LINE = 600  # longer lines are dumps, not statements of a result
 NUMBER = re.compile(r"(?<![\w.\-/])[-−]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?![\w/]|\.\d)")
 KEY_VALUE = re.compile(r"([A-Za-z_][\w.\-]*)\s*[:=]\s*$")
+DOCUMENT_SUFFIXES = {".pdf", ".txt"}
+BUILD_DIRS = {"output", "build", "_build", "dist", "target"}
 MEAN_HEADER = re.compile(r"mean|average|avg|平均|均值", re.I)
 STATS = {"mean", "value", "median", "estimate", "point", "avg", "average"}
 CONTAINERS = {"backbones", "backbone", "methods", "method", "results", "result", "metrics", "summary", "main",
@@ -251,6 +253,12 @@ def _token_matches(t: str, u: str) -> bool:
     return t == u or (len(t) == 1 and u.startswith(t)) or (len(t) >= 5 and len(u) >= 5 and _common_prefix(t, u) >= 5)
 
 
+def _about_row(name: str, ctoks: set[str]) -> bool:
+    """Does this key or file name name the row? Every word must: vgg_delta_uniform is not the Uniform row."""
+    words = [u for u in tokens(name) if not u.isdigit()]
+    return bool(words) and all(any(_token_matches(t, u) for t in ctoks) for u in words)
+
+
 def template(entry: Entry, claim_tokens: set[str]) -> str:
     """The entry's location with row-specific parts wildcarded: /backbones/*/methods/*/coverage.
 
@@ -266,7 +274,7 @@ def template(entry: Entry, claim_tokens: set[str]) -> str:
     parts = []
     for i, k in enumerate(entry.keys):
         is_row = i < len(entry.keys) - n_leaf and (
-            k.isdigit() or any(_token_matches(t, u) for t in claim_tokens for u in tokens(k)))
+            k.isdigit() or _about_row(k, claim_tokens))
         parts.append("*" if is_row else k)
     return "/" + "/".join(parts)
 
@@ -309,10 +317,28 @@ def family(path: str, ctoks: set[str]) -> str:
     """The file path with row names wildcarded: logs/alpha.log -> logs/*.log for row "alpha"."""
     parts = path.split("/")
     for i in range(max(0, len(parts) - 2), len(parts)):
+        if not _about_row(PurePosixPath(parts[i]).stem, ctoks):
+            continue
         for t in ctoks:
             if not t.isdigit():
                 parts[i] = re.sub(rf"(?i)(?<![0-9a-z]){re.escape(t)}(?![0-9a-z])", "*", parts[i])
     return "/".join(parts)
+
+
+def is_document(path: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in DOCUMENT_SUFFIXES
+
+
+def _usable_for(e: Entry, report: str) -> bool:
+    """Can this entry be evidence for this report? A document built from the report would only repeat it: a wrong
+    number in a .tex compiles into the PDF and then "verifies". LaTeX is what produces PDFs, so a LaTeX report takes
+    no documents at all. Another report may cite a document (an audit of a paper), but not its own output."""
+    if not e.text or not is_document(e.path):
+        return True
+    doc, source = PurePosixPath(e.path), PurePosixPath(report)
+    if source.suffix.lower() == ".tex":
+        return False
+    return doc.stem != source.stem and not BUILD_DIRS & {part.lower() for part in doc.parent.parts}
 
 
 def claim_tokens(c: Any) -> set[str]:
@@ -338,7 +364,14 @@ def infer_column_maps(claims: list[Any], idx: Index) -> dict[tuple[str, int], di
             votes.update(_cell_votes(c, idx))
         # Free text only answers when no structured result does: position in a line is weak evidence.
         structured = Counter({k: v for k, v in votes.items() if not _is_text(k)})
-        m = _choose_location(structured, cs, idx) or _choose_location(votes, cs, idx)
+        # A report inside a folder belongs to what is in that folder: a run's report is checked against that run,
+        # and another run differing from it is not a contradiction. At the project root this says nothing.
+        folder = str(PurePosixPath(cs[0].locator.path).parent)
+        own = Counter({k: v for k, v in structured.items() if folder != "." and k[0].startswith(folder + "/")})
+        m = _choose_location(own, cs, idx)
+        if m:
+            m["own_folder"] = True
+        m = m or _choose_location(structured, cs, idx) or _choose_location(votes, cs, idx)
         if m:
             maps[col_key] = m
     return maps
@@ -447,12 +480,13 @@ def _cell_votes(c: Any, idx: Index) -> frozenset:
         return frozenset()
     ctoks = claim_tokens(c)
     scale = c.context.get("scale", "1")
-    key = (c.value, c.places, scale, frozenset(ctoks))
+    report = c.locator.path
+    key = (c.value, c.places, scale, frozenset(ctoks), report)
     if key not in idx.voted:
         seen = set()
         for sc in scale_options(scale):
             target, places = scaled_target(c.value, c.places, sc)
-            hits = [e for e in idx.matching(target, places) if _names_this_row(e, ctoks, idx)]
+            hits = [e for e in idx.matching(target, places) if _names_this_row(e, ctoks, idx) and _usable_for(e, report)]
             seen |= {(family(e.path, ctoks), template(e, ctoks), sc) for e in label_hits(ctoks, hits)}
         idx.voted[key] = frozenset(seen)
     return idx.voted[key]
@@ -518,7 +552,7 @@ def _aggregate_groups(idx: Index, c: Any) -> dict[tuple[str, str], list[Entry]]:
     ctoks = claim_tokens(c)
     pool = {id(e): e for t in ctoks for e in idx.by_label.get(t, [])}
     groups: dict[tuple[str, str], list[Entry]] = {}
-    for e in label_hits(ctoks, list(pool.values())):
+    for e in label_hits(ctoks, [e for e in pool.values() if _usable_for(e, c.locator.path)]):
         groups.setdefault((re.sub(r"\d+", "#", e.path), template(e, ctoks)), []).append(e)
     return {k: v for k, v in groups.items() if len(v) >= 2}
 

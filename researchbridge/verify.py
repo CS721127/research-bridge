@@ -312,6 +312,8 @@ class Checker:
         if m:
             target, places = locate.scaled_target(c.value, c.places, m["scale"])
             mapping = f"列“{c.metric}”按 {m['support']}/{m['rows']} 行的数值与行标签一致，推断对应 {m['path']} 中的 {m['template']}"
+            if m.get("own_folder"):
+                mapping += "（与报告在同一目录）"
             if m["scale"] != ctx.get("scale", "1"):
                 mapping += "；单位换算同样由多行推断（" + {"e-3": "报告为毫秒，文件为秒", "1": "文件已按报告单位存储"}.get(m["scale"], m["scale"]) + "）"
             if m["also"]:
@@ -364,6 +366,9 @@ class Checker:
                                     "还是不同次运行；修改时间只作参考。",
                                     "确认哪一处是报告依据：如为旧运行，用 decide --ack --status verified 记录；如应一致，检查结果文件",
                                     ev + [self._entry_ev(a)], needs_review=True)
+                if locate.is_document(e.path):
+                    return self.add(c, "table_value", VERIFIED, facts + ["来源是文档文本，不是运行记录"],
+                                    "报告与这份文档一致，只能说明两份文档相符，不能说明数值来自实际运行。", evidence=ev)
                 return self.add(c, "table_value", VERIFIED, facts,
                                 "报告数值与结果文件一致；列的对应关系由多行数值一致推断，没有核对列的文字含义。", evidence=ev)
             return self.add(c, "table_value", CONFLICTING, facts,
@@ -386,7 +391,8 @@ class Checker:
                  "该数值没有可定位的结构化来源（可能在笔记本输出、日志或未保存的计算中）。", "补充来源", [claim_ev])
 
     def _entry_ev(self, e: locate.Entry) -> Evidence:
-        return self.ev(e.path, e.value, pointer=e.pointer, page=e.page, line=e.line, cell=e.cell)
+        role = "secondary" if locate.is_document(e.path) else "primary"
+        return self.ev(e.path, e.value, role=role, pointer=e.pointer, page=e.page, line=e.line, cell=e.cell)
 
     def check_aggregate_cell(self, c: Claim, a: dict[str, Any], label: str, claim_ev: Evidence) -> None:
         """A mean, optionally with a spread, that no file stores: recompute it from the records it summarises."""
@@ -414,7 +420,10 @@ class Checker:
 
     def _disagreeing_copy(self, c: Claim, m: dict[str, Any], ctoks: set[str]) -> tuple[locate.Entry, str] | None:
         for alt in m.get("alternates", []):
-            a = locate.mapped_entry(self.index, {**alt, "condition": m.get("condition")}, ctoks)
+            # The condition belongs to the mapped location. A record that keeps it in its path has no such field,
+            # so it applies only where this location holds several values for the row.
+            a = locate.mapped_entry(self.index, {**alt, "condition": None}, ctoks) or \
+                locate.mapped_entry(self.index, {**alt, "condition": m.get("condition")}, ctoks)
             if a is None:
                 continue
             target, places = locate.scaled_target(c.value, c.places, alt["scale"])
