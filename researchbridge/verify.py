@@ -21,6 +21,7 @@ from typing import Any, Callable
 from .ingest import Parsed
 from .model import (CONFLICTING, INSUFFICIENT, NOT_CHECKED, STATUS_ZH, VERIFIED, Claim, Evidence, Finding, Locator,
                     Run, ToolExecution)
+from . import locate
 from .resolve import basename
 
 COMPARABLE_KEYS = ("model", "revision", "script_sha256", "protocol", "seed", "inference_precision", "generation_settings")
@@ -47,14 +48,18 @@ class Checker:
         self.excluded: set[float] = set()
         self._field_notes: dict[str, list[str]] = {}
         self._subject = ""  # what the current project-level check is about (part of the finding's stable key)
+        self.index: locate.Index | None = None
+        self.col_maps: dict[tuple[str, int], dict[str, Any]] = {}
+        self.derived: dict[tuple[str, int], dict[str, Any]] = {}
         self.plan = self._find_plan()
 
     # ------------------------------------------------------------ helpers
-    def tool(self, name: str, args: dict[str, Any], fn: Callable[[], Any]) -> Any:
+    def tool(self, name: str, args: dict[str, Any], fn: Callable[[], Any],
+             record: Callable[[Any], Any] | None = None) -> Any:
         """Run one read-only check and keep a trace of it (arguments, result or error)."""
         try:
             result = fn()
-            self.tools.append(ToolExecution(name, args, _summ(result)))
+            self.tools.append(ToolExecution(name, args, record(result) if record else _summ(result)))
             return result
         except Exception as e:
             self.tools.append(ToolExecution(name, args, None, ok=False, error=f"{type(e).__name__}: {e}"))
@@ -185,6 +190,18 @@ class Checker:
                 actual = self.tool("hash_file", {"path": sel["weights"]}, lambda sel=sel: self.hash_file(sel["weights"]))
                 sel["actual_sha256"] = actual
                 sel["hash_ok"] = actual is not None and actual == str(sel["record"]["weight_sha256"]).lower()
+        tables = [c for c in claims if c.kind == "table_value"]
+        if tables:  # value index and column mappings are shared by every table claim
+            self.index = self.tool("build_value_index", {"files": "json/csv aggregate results"},
+                                   lambda: locate.build_index(self.files),
+                                   record=lambda ix: {"files": ix.files, "numbers": ix.entries})
+            self.col_maps = self.tool("infer_column_maps", {"claims": len(tables)},
+                                      lambda: locate.infer_column_maps(tables, self.index),
+                                      record=lambda ms: {f"{t}:{c}": v for (t, c), v in ms.items()}) or {}
+            self.derived = self.tool("infer_derived_columns", {"claims": len(tables)},
+                                     lambda: locate.infer_derived_columns(tables, self.index, self.col_maps),
+                                     record=lambda ds: {f"{t}:{c}": {k: v for k, v in d.items() if k != "source"}
+                                                        for (t, c), d in ds.items()}) or {}
         for c in claims:
             if c.kind == "excluded":
                 self.excluded.add(float(c.context["fraction"]))
@@ -271,6 +288,102 @@ class Checker:
         else:
             self.add(c, "training_documents", CONFLICTING, facts, "报告或运行之间的训练篇数不一致。",
                      "核对数据抽样与报告", ev)
+
+    def check_table_value(self, c: Claim) -> None:
+        ctx = c.context
+        target, places = locate.scaled_target(c.value, c.places, ctx.get("scale", "1"))
+        ctoks = locate.claim_tokens(c)
+        label = f"“{ctx['row']}”·“{c.metric}” = {c.display}"
+        claim_ev = Evidence(c.locator, c.display)
+        if self.index is None:
+            return self.add(c, "table_value", INSUFFICIENT, [f"报告写 {label}", "没有可检索的结构化结果文件"], evidence=[claim_ev])
+        m = self.col_maps.get((ctx["table"], ctx["col"]))
+        if m:
+            target, places = locate.scaled_target(c.value, c.places, m["scale"])
+            mapping = f"列“{c.metric}”按 {m['support']}/{m['rows']} 行的数值与行标签一致，推断对应 {m['path']} 中的 {m['template']}"
+            if m["scale"] != ctx.get("scale", "1"):
+                mapping += "；单位换算同样由多行推断（" + {"e-3": "报告为毫秒，文件为秒", "1": "文件已按报告单位存储"}.get(m["scale"], m["scale"]) + "）"
+            if m["also"]:
+                mapping += f"（{', '.join(m['also'][:2])} 也有相同数值）"
+            if m.get("condition"):
+                mapping += "；条件由多行数值推断：" + "，".join(f"{k}={v}" for k, v in sorted(m["condition"].items()))
+            _, best = locate.best_by_label(ctoks, locate.entries_for(self.index, m["path"], m["template"], ctoks))
+            best = locate.apply_condition(best, m.get("condition") or {})
+            if not best:
+                return self.add(c, "table_value", INSUFFICIENT, [f"报告写 {label}", mapping, f"{m['path']} 中没有与该行标签匹配的条目"],
+                                "该行在推断的结果字段中找不到对应条目。", "确认该行对应的结果记录", [claim_ev])
+            distinct = {Decimal(repr(e.value)).quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP) for e in best}
+            if len(distinct) > 1:
+                return self.add(c, "table_value", INSUFFICIENT,
+                                [f"报告写 {label}", mapping, "多个条目与该行标签同样匹配且数值不同："
+                                 + "；".join(f"{e.pointer}={e.value:.6g}" for e in best[:3])],
+                                "无法唯一确定该行对应哪条结果。", "用 decide 说明对应关系", [claim_ev], needs_review=True)
+            e = best[0]
+            ok = locate._rounds_to(e.value, target, places)
+            facts = [f"报告写 {label}", mapping, f"{e.path}#{e.pointer} = {e.value:.6g}（按报告精度 {'一致' if ok else '不一致'}）"]
+            ev = [claim_ev, self.ev(e.path, e.value, pointer=e.pointer)]
+            if ok:
+                other = self._disagreeing_copy(c, m, ctoks)
+                if other:
+                    a, _ = other
+                    return self.add(c, "table_value", CONFLICTING,
+                                    facts + [f"另一处记录 {a.path}#{a.pointer} = {a.value:.6g}（该位置在其他行与此列一致，这一行不同）",
+                                             f"修改时间：{e.path} {self.files[e.path].artifact.mtime}；"
+                                             f"{a.path} {self.files[a.path].artifact.mtime}"],
+                                    "项目中有两处记录在这一行不同，报告与其中一处相符。仅凭文件无法判断它们是同一结果的两份副本，"
+                                    "还是不同次运行；修改时间只作参考。",
+                                    "确认哪一处是报告依据：如为旧运行，用 decide --ack --status verified 记录；如应一致，检查结果文件",
+                                    ev + [self.ev(a.path, a.value, pointer=a.pointer)], needs_review=True)
+                return self.add(c, "table_value", VERIFIED, facts,
+                                "报告数值与结果文件一致；列的对应关系由多行数值一致推断，没有核对列的文字含义。", evidence=ev)
+            return self.add(c, "table_value", CONFLICTING, facts,
+                            "同一列其他行与该结果字段一致，这一行不一致。", "核对该行数值或结果文件", ev)
+        d = self.derived.get((ctx["table"], ctx["col"]))
+        if d:
+            return self.check_derived_cell(c, d, label, claim_ev)
+        hits = self.index.matching(target, places)
+        _, best = locate.best_by_label(ctoks, hits)
+        if best:
+            return self.add(c, "table_value", INSUFFICIENT,
+                            [f"报告写 {label}", "该列无法从多行推断出一致的结果字段",
+                             "按行标签与数值找到候选：" + "；".join(f"{e.path}#{e.pointer}" for e in best[:3])],
+                            "有候选来源，但无法确定列的对应关系。", "确认该数值的来源", [claim_ev])
+        if hits:
+            return self.add(c, "table_value", INSUFFICIENT,
+                            [f"报告写 {label}", f"只找到 {len(hits)} 处数值相同但行标签不符的位置（可能是巧合），不作为证据"],
+                            "没有可靠的结构化来源。", "补充该数值的结果文件或在报告中注明来源", [claim_ev])
+        self.add(c, "table_value", INSUFFICIENT, [f"报告写 {label}", f"在 {self.index.files} 个结构化结果文件中没有找到该数值"],
+                 "该数值没有可定位的结构化来源（可能在笔记本输出、日志或未保存的计算中）。", "补充来源", [claim_ev])
+
+    def _disagreeing_copy(self, c: Claim, m: dict[str, Any], ctoks: set[str]) -> tuple[locate.Entry, str] | None:
+        for alt in m.get("alternates", []):
+            a = locate.mapped_entry(self.index, {**alt, "condition": m.get("condition")}, ctoks)
+            if a is None:
+                continue
+            target, places = locate.scaled_target(c.value, c.places, alt["scale"])
+            if not locate._rounds_to(a.value, target, places):
+                return a, alt["scale"]
+        return None
+
+    def check_derived_cell(self, c: Claim, d: dict[str, Any], label: str, claim_ev: Evidence) -> None:
+        """A cell computed from another column: recompute it from the stored values, not the rounded report."""
+        scale = f" × {d['k']}" if d["k"] != 1 else ""
+        rule = (f"列“{c.metric}”按 {d['support']}/{d['rows']} 行的数值推断为"
+                f"（“{d['source_header']}” − “{d['base']}”行）{scale}")
+        src = d["source"]
+        e = locate.mapped_entry(self.index, src, locate.claim_tokens(c))
+        b = locate.mapped_entry(self.index, src, d["base_tokens"])
+        if e is None or b is None:
+            return self.add(c, "table_value", INSUFFICIENT, [f"报告写 {label}", rule, "该行或基准行没有唯一的结果记录"],
+                            "无法重新计算这一格。", "确认该行对应的结果记录", [claim_ev])
+        got = d["k"] * (e.value - b.value)
+        ok = locate._rounds_to(got, c.value, c.places)
+        facts = [f"报告写 {label}", rule, f"用 {src['path']} 重新计算：{d['k']} × ({e.value:.6g} − {b.value:.6g}) = {got:.6g}"
+                 f"（按报告精度 {'一致' if ok else '不一致'}）"]
+        ev = [claim_ev, self.ev(e.path, e.value, pointer=e.pointer), self.ev(b.path, b.value, pointer=b.pointer)]
+        if ok:
+            return self.add(c, "table_value", VERIFIED, facts, "由结果文件重新计算的差值与报告一致；计算关系由多行数值推断。", evidence=ev)
+        self.add(c, "table_value", CONFLICTING, facts, "同一列其他行符合这一计算关系，这一行不符合。", "核对该行数值", ev)
 
     def check_best_epoch(self, c: Claim) -> None:
         frac, claimed = c.context["fraction"], int(c.value)

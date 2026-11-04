@@ -73,11 +73,14 @@ def render_md(rep: dict[str, Any]) -> str:
         group = [f for f in rep["findings"] if f["status"] == status and not f["needs_review"]]
         if group:
             out += [f"## {STATUS_ZH[status]}", ""]
+            cells = [f for f in group if f["check"] == "table_value" and status == INSUFFICIENT]
             for f in group:
-                out += _finding_md(f, claims)
+                if f not in cells:
+                    out += _finding_md(f, claims)
+            out += _unlocated_tables(cells, claims)
 
     verified = [f for f in rep["findings"] if f["status"] == VERIFIED]
-    metric_rows = [f for f in verified if f["check"] == "metric_value"]
+    metric_rows = [f for f in verified if f["check"] in ("metric_value", "table_value")]
     if metric_rows:
         out += ["## 已验证：指标数值", "",
                 "| 主张位置 | 指标 | 报告值 | 运行记录 | 原始值 | 逐篇重算 |", "|---|---|---|---|---|---|"]
@@ -85,11 +88,12 @@ def render_md(rep: dict[str, Any]) -> str:
             c = claims[f["claim_id"]]
             prim = next((e for e in f["evidence"] if e["role"] == "primary" and e["locator"]["pointer"]), None)
             rec = next((e for e in f["evidence"] if e["role"] == "recomputed"), None)
-            out.append(f"| {_loc(c['locator'])} | {c['metric']} | {c.get('display') or f['evidence'][0]['value']} | "
+            name = f"{c['context']['row']} · {c['metric']}" if c["kind"] == "table_value" else c["metric"]
+            out.append(f"| {_loc(c['locator'])} | {name} | {c.get('display') or f['evidence'][0]['value']} | "
                        f"{_loc(prim['locator']) if prim else '—'} | {_num(prim['value']) if prim else '—'} | "
-                       f"{'一致' if rec else '未重算'} |")
+                       f"{'一致' if rec else ('—' if c['kind'] == 'table_value' else '未重算')} |")
         out.append("")
-    others = [f for f in verified if f["check"] != "metric_value"]
+    others = [f for f in verified if f["check"] not in ("metric_value", "table_value")]
     if others:
         out += ["## 已验证：其他检查", ""]
         for f in others:
@@ -123,6 +127,7 @@ def render_md(rep: dict[str, Any]) -> str:
         out.append("")
     out += ["## 局限", "",
             "- 主张由规则从报告表格和固定句式中抽取；未抽取的陈述列在上方，没有被检查。",
+            "- 表格列与结果字段的对应关系由多行数值推断，没有核对列标题的文字含义：两列整体互换时，映射会跟随数值，不会报错。",
             "- 只核对本目录内的记录：找不到证据不代表结果错误，也不能排除目录外存在其他记录。",
             "- 没有重新训练或重新运行评估；“逐篇重算”只是用已保存的逐篇计数重新计算指标。", ""]
     return "\n".join(out)
@@ -142,6 +147,22 @@ def _finding_md(f: dict[str, Any], claims: dict[str, Any], brief: bool = False) 
         lines.append("- 证据：" + "；".join(f"{_loc(e['locator'])}" + (f"（{e['role']}）" if e["role"] != "primary" else "")
                                        + (f" sha256 {e['sha256'][:12]}" if e.get("sha256") else "") for e in ev[:4]))
     return lines + [""]
+
+
+def _unlocated_tables(cells: list[dict[str, Any]], claims: dict[str, Any]) -> list[str]:
+    """Table cells without a source, one line per table: the table is what a reader acts on, not each cell."""
+    tables: dict[str, list[dict[str, Any]]] = {}
+    for f in cells:
+        tables.setdefault(claims[f["claim_id"]]["context"]["table"], []).append(f)
+    if not tables:
+        return []
+    out = ["**未能定位来源的表格单元格**（逐格结果见 JSON 报告）", ""]
+    for table, fs in sorted(tables.items()):
+        cs = [claims[f["claim_id"]] for f in fs]
+        lines = sorted(c["locator"]["line"] for c in cs)
+        sample = "；".join(f"{c['context']['row']} · {c['metric']} = {c.get('display')}" for c in cs[:2])
+        out.append(f"- {table}（第 {lines[0]}–{lines[-1]} 行）：{len(fs)} 格，例如 {sample}。{fs[0]['inference']}")
+    return out + [""]
 
 
 def _loc(l: dict[str, Any]) -> str:

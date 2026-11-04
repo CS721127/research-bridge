@@ -32,6 +32,7 @@ from .verify import run_checks
 
 REPO = Path(__file__).resolve().parents[1]
 # Instructions for people or coding agents, not research reports: never mined for claims by default.
+REPORT_DIRS = {"docs", "doc", "report", "reports", "paper", "papers", "tables", "results"}
 INSTRUCTION_FILES = re.compile(r"^(AGENTS|CLAUDE|CODEX[\w-]*|GEMINI|CONTRIBUTING|CODE_OF_CONDUCT|[\w-]*TASK[\w-]*)\.md$", re.I)
 
 
@@ -51,9 +52,18 @@ def default_reports(files: dict, runs: dict | None = None) -> list[str]:
     from pathlib import PurePosixPath
 
     folders = {"."} | {str(PurePosixPath(r.path).parent) for r in (runs or {}).values()}
-    return sorted(rel for rel, p in files.items()
-                  if p.artifact.kind == "markdown" and str(PurePosixPath(rel).parent) in folders
-                  and not INSTRUCTION_FILES.match(PurePosixPath(rel).name))
+
+    def is_report(rel: str, p) -> bool:
+        parts = PurePosixPath(rel).parts
+        in_docs = len(parts) <= 3 and any(part.lower() in REPORT_DIRS for part in parts[:-1])
+        if INSTRUCTION_FILES.match(parts[-1]):
+            return False
+        if p.artifact.kind == "markdown":
+            return str(PurePosixPath(rel).parent) in folders or in_docs
+        # LaTeX: only files that hold tables (paper prose is not mined)
+        return p.artifact.kind == "latex" and in_docs and any("\\begin{tabular}" in l for l in p.lines)
+
+    return sorted(rel for rel, p in files.items() if is_report(rel, p))
 
 
 def analyse(project: Path, reports: list[str] | None, claims_file: Path | None, decisions: dict[str, Any]):

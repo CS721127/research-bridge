@@ -81,12 +81,16 @@ class Extractor:
 
     # ------------------------------------------------------------- tables
     def tables(self, path: str, lines: list[str]) -> set[int]:
+        self._table_no = getattr(self, "_table_no", 0)
         used: set[int] = set()
         i = 0
         while i < len(lines) - 1:
             if lines[i].lstrip().startswith("|") and re.match(r"^\s*\|?\s*:?-{3,}", lines[i + 1]):
                 headers = [c.strip() for c in lines[i].strip().strip("|").split("|")]
                 roles = [_column_role(h) for h in headers]
+                self._table_no += 1
+                self._table = f"{path}#t{self._table_no}"
+                self._groups = [""] * len(headers)
                 j = i + 2
                 used.update({i, i + 1})
                 while j < len(lines) and lines[j].lstrip().startswith("|"):
@@ -111,7 +115,9 @@ class Extractor:
             ctx["selected"] = True
             self.add("best_epoch", raw, loc, context=dict(ctx), value=Decimal(ctx["epoch"]), places=0)
         if "fraction" not in ctx or "epoch" not in ctx:
-            self.unextracted.append(loc)  # a metric row we cannot attach to a run
+            # Not a fraction/epoch table: fall back to generic "row label x column header" value claims.
+            if not self.generic_row(loc, headers, cells):
+                self.unextracted.append(loc)
             return
         for role, cell in row.items():
             if role and role.startswith("metric:"):
@@ -127,6 +133,69 @@ class Extractor:
         for name in ("training_documents", "invalid_json_documents"):
             if row.get(name, "").isdigit():
                 self.add("count", raw, loc, context=dict(ctx), metric=name, value=Decimal(row[name]), places=0)
+
+    # ------------------------------------------------------ generic tables
+    def generic_row(self, loc: Locator, headers: list[str], cells: list[str]) -> bool:
+        """Each numeric cell becomes a claim keyed by the row's leading text cells and its column header."""
+        labels = []
+        for cell in cells:
+            if _first_number(cell) is not None:
+                break
+            labels.append(cell)
+        row = " ".join(l for l in labels if l).strip()
+        if not row:
+            return False
+        added = False
+        for i, cell in enumerate(cells[len(labels):], start=len(labels)):
+            num = _first_number(cell)
+            if num is None or i >= len(headers):
+                continue
+            header = headers[i]
+            group = self._groups[i] if i < len(self._groups) else ""
+            value, places = num
+            scale = _header_scale(header)
+            self.add("table_value", loc.text or "", loc,
+                     context={"table": self._table, "column": header, "group": group, "row": row, "col": i,
+                              "scale": scale},
+                     metric=f"{group} {header}".strip(), value=value, places=places, display=cell.split("[")[0].strip())
+            added = True
+        return added
+
+    def latex_tables(self, path: str, lines: list[str]) -> None:
+        """tabular environments: \\multicolumn group headers, the header row before \\midrule, then data rows."""
+        text = "\n".join(lines)
+        for m in re.finditer(r"\\begin\{tabular\}.*?\n(.*?)\\end\{tabular\}", text, re.S):
+            start_line = text[:m.start(1)].count("\n") + 1
+            body = m.group(1)
+            rows, line_no = [], start_line
+            rules = r"\\(toprule|midrule|bottomrule|hline|cmidrule\{[^}]*\})"
+            for chunk in re.split(r"\\\\", body):
+                clean = re.sub(rules, "", chunk).strip()
+                lead = chunk[:len(chunk) - len(chunk.lstrip())].count("\n")  # blank lines before the row
+                if clean:
+                    rows.append((line_no + lead, clean, "\\midrule" in chunk))
+                line_no += chunk.count("\n")
+            header_idx = next((i for i, (_, r, _) in enumerate(rows)
+                               if i + 1 < len(rows) and rows[i + 1][2]), None)
+            if header_idx is None:
+                continue
+            self._table_no = getattr(self, "_table_no", 0) + 1
+            self._table = f"{path}#t{self._table_no}"
+            headers = [_tex_clean(c) for c in _tex_cells(rows[header_idx][1])]
+            groups = [""] * len(headers)
+            for _, r, _ in rows[:header_idx]:
+                col = 0
+                for cell in r.split("&"):
+                    mc = re.search(r"\\multicolumn\{(\d+)\}\{[^}]*\}\{(.*)\}", cell.strip())
+                    span, label = (int(mc[1]), _tex_clean(mc[2])) if mc else (1, _tex_clean(cell))
+                    for k in range(col, min(col + span, len(groups))):
+                        groups[k] = label
+                    col += span
+            self._groups = groups
+            for lineno, r, _ in rows[header_idx + 1:]:
+                cells = [_tex_clean(c) for c in _tex_cells(r)]
+                loc = Locator(path, line=lineno, text=re.sub(r"\s+", " ", r).strip()[:200])
+                self.generic_row(loc, headers, cells)
 
     # ---------------------------------------------------------- sentences
     SENTENCE_RULES: list[tuple[str, re.Pattern]] = [
@@ -192,10 +261,40 @@ class Extractor:
                 self.unextracted.append(loc)
 
 
+def _first_number(cell: str) -> tuple[Decimal, int] | None:
+    m = re.match(r"^\s*([-−+]?\d+(?:\.\d+)?)\s*%?(?:\s*\[.*\])?\s*$", cell.replace(",", ""))
+    if not m:
+        return None
+    return parse_number(m[1].replace("−", "-"))
+
+
+def _header_scale(header: str) -> str:
+    """How a reported number maps onto the stored value: percent, or 10^k-scaled columns like "10^3 R"."""
+    k = re.search(r"10\^\{?(\d+)\}?", header)
+    if k:
+        return f"e-{k[1]}"
+    if re.search(r"毫秒|(?<![a-zA-Z])ms(?![a-zA-Z])", header):
+        return "ms"
+    return "pct" if "%" in header else "1"
+
+
+def _tex_cells(row: str) -> list[str]:
+    return [c.strip() for c in row.split("&")]
+
+
+def _tex_clean(cell: str) -> str:
+    c = re.sub(r"\\(textbf|textit|emph|mathrm|text)\{([^}]*)\}", r"\2", cell)
+    c = c.replace("\\%", "%").replace("$", "").replace("\\", "")
+    return re.sub(r"\s+", " ", c).strip()
+
+
 def extract(files: dict[str, Parsed], reports: list[str], user_claims: Path | None = None) -> tuple[list[Claim], list[Locator]]:
     ex = Extractor()
     for rel in reports:
         p = files.get(rel)
+        if p is not None and p.artifact.kind == "latex":
+            ex.latex_tables(rel, p.lines)
+            continue
         if p is None or p.artifact.kind != "markdown":
             continue
         used = ex.tables(rel, p.lines)

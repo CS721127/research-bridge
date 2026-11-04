@@ -20,7 +20,7 @@ from .model import Artifact
 KINDS = {
     ".md": "markdown", ".markdown": "markdown", ".json": "json", ".jsonl": "jsonl", ".csv": "csv", ".tsv": "csv",
     ".ipynb": "notebook", ".log": "text", ".txt": "text", ".py": "python", ".pdf": "pdf",
-    ".yaml": "text", ".yml": "text", ".toml": "text", ".cfg": "text", ".jinja": "text",
+    ".yaml": "text", ".yml": "text", ".toml": "text", ".cfg": "text", ".jinja": "text", ".tex": "latex",
 }
 BINARY = {".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".zip", ".tar", ".gz", ".npy", ".npz", ".pkl", ".png",
           ".jpg", ".jpeg", ".gif", ".parquet", ".arrow", ".h5"}
