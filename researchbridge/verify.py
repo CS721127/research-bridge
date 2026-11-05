@@ -349,7 +349,10 @@ class Checker:
             facts = [f"报告写 {label}", mapping, f"{e.path}#{e.pointer} = {e.value:.6g}（按报告精度 {'一致' if ok else '不一致'}）"]
             ev = [claim_ev, self._entry_ev(e)]
             if ok:
-                mismatch = locate.meaning_mismatch(ctx.get("part_name") or ctx["column"], f"{PurePosixPath(e.path).stem} {m['template']}")
+                said = ctx.get("part_name") or ctx["column"]
+                if ctx.get("section"):  # | **Gender** | **AUROC** |: the section row says what this column measures here
+                    said = f"{ctx.get('group', '')} {said}"
+                mismatch = locate.meaning_mismatch(said, f"{PurePosixPath(e.path).stem} {m['template']}")
                 if mismatch:
                     if mismatch[0] in ("超参数", "计数"):
                         return self.add(c, "table_value", INSUFFICIENT, facts + [mismatch[1]],
@@ -360,6 +363,8 @@ class Checker:
                 if spread:
                     return self.add(c, "table_value", CONFLICTING, facts + [f"报告写 ± {ctx['std']}，同一记录的 {spread[0]} = {spread[1]:.6g}"],
                                     "均值相符，但报告写的波动范围与记录不一致。", "核对波动范围的计算方式", ev)
+                if ctx.get("std") and not locate.has_stored_spread(e):
+                    facts.append(f"报告还写了 ± {ctx['std']}，这条记录没有对应字段，只核对了均值")
                 problem = locate.record_problem(e)
                 if problem:
                     return self.add(c, "table_value", INSUFFICIENT, facts + [f"同一记录写明 {problem}"],

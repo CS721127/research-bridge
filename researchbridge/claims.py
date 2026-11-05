@@ -89,14 +89,23 @@ class Extractor:
                 headers = [c.strip() for c in lines[i].strip().strip("|").split("|")]
                 roles = [_column_role(h) for h in headers]
                 self._table_no += 1
-                self._table = f"{path}#t{self._table_no}"
+                table = self._table = f"{path}#t{self._table_no}"
                 self._groups = [""] * len(headers)
+                self._section = ""
+                sections = 0
                 j = i + 2
                 used.update({i, i + 1})
                 while j < len(lines) and lines[j].lstrip().startswith("|"):
                     cells = [c.strip() for c in lines[j].strip().strip("|").split("|")]
-                    self._row(path, j + 1, lines[j], dict(zip(roles, cells)), headers, cells)
                     used.add(j)
+                    if _is_section(cells):
+                        # | **Gender** | **AUROC** |: the rows below belong to this dataset and metric, each section its own table.
+                        sections += 1
+                        self._table = f"{table}/s{sections}"
+                        self._section = _strip_markup(cells[0])
+                        self._groups = [""] + [_strip_markup(c) for c in cells[1:]] + [""] * (len(headers) - len(cells))
+                    else:
+                        self._row(path, j + 1, lines[j], dict(zip(roles, cells)), headers, cells)
                     j += 1
                 i = j
             else:
@@ -155,9 +164,16 @@ class Extractor:
         if not row:
             if not cells or _first_number(cells[0]) is None:
                 return False
+            if "±" in _strip_markup(cells[0]):
+                # A measurement cannot name a row: | 0.643 ± 0.004 | 0.646 ± 0.003 | has no row name to check against.
+                for i, cell in enumerate(cells):
+                    if CELL_NUMBER.search(_strip_markup(cell)):
+                        head = headers[i] if i < len(headers) else ""
+                        self.unextracted.append(Locator(loc.path, line=loc.line, pointer=f"第{i + 1}列 {head}".strip(), text=_strip_markup(cell)))
+                return True
             # Every cell is a number, so the first one is the row's key: | 20 | 0.826 | 76.69% |
             row, start = _strip_markup(cells[0]), 1
-        scope = _row_scope(headers[0]) if headers else ""
+        scope = " ".join(s for s in (_row_scope(headers[0]) if headers else "", getattr(self, "_section", "")) if s)
         added = False
         for i, cell in enumerate(cells[start:], start=start):
             if i < start or i >= len(headers):
@@ -180,6 +196,8 @@ class Extractor:
             context = {"table": self._table, "column": header, "group": group, "row": row, "col": i, "scale": scale}
             if scope:
                 context["scope"] = scope
+            if getattr(self, "_section", ""):
+                context["section"] = self._section
             std = re.search(r"±\s*(\d+(?:\.\d+)?)", shown)
             if std:
                 context["std"] = std[1]
@@ -207,6 +225,8 @@ class Extractor:
                        "scale": scale, "cell": col, "part": k, "part_name": names[k]}
             if scope:
                 context["scope"] = scope
+            if getattr(self, "_section", ""):
+                context["section"] = self._section
             self.add("table_value", loc.text or "", loc, context=context, metric=f"{group} {header}[{k + 1}]".strip(),
                      value=value, places=places, display=shown)
 
@@ -317,8 +337,15 @@ ID_HEADER = re.compile(r"^(#|id|no\.?|num|index|case|编号|序号|案例)$", re
 
 
 def _strip_markup(cell: str) -> str:
-    """Emphasis around a value: **0.91**, __0.91__, `0.91`, $0.91$."""
-    return re.sub(r"\*\*|__|`|\$", "", cell).strip()
+    """Emphasis around a value: **0.91**, __0.91__, `0.91`, $0.91$. Spread signs become ±: $\\pm$, \\pm, +/-, +-."""
+    text = re.sub(r"\*\*|__|`|\$", "", cell)
+    return re.sub(r"\\pm(?![A-Za-z])|&plusmn;|\+/-|\+-", "±", text).strip()
+
+
+def _is_section(cells: list[str]) -> bool:
+    """A row that only names what follows: a bold first cell and no numbers anywhere."""
+    first = cells[0].strip() if cells else ""
+    return bool(re.fullmatch(r"(\*\*|__).+\1", first)) and not any(CELL_NUMBER.search(_strip_markup(c)) for c in cells)
 
 
 CELL_NUMBER = re.compile(r"(?<![A-Za-z0-9_.])(?:\d+(?:\.\d+)?|\.\d+)%?(?![A-Za-z0-9_])")

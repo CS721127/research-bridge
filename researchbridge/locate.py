@@ -26,6 +26,9 @@ MAX_TEXT_LINE = 600  # longer lines are dumps, not statements of a result
 NAME_NUMBER = re.compile(r"^\s*[\w@.+\-]*[:=]\d+(?=\s+[\[({])")
 NUMBER = re.compile(r"(?<![\w.\-/])[-−]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?![\w/]|\.\d)")
 KEY_VALUE = re.compile(r"([A-Za-z_][\w.\-]*)\s*[:=]\s*$")
+ALIGNED_COLUMN = re.compile(r"[A-Za-z_%][\w%./\-]*")
+ALIGNED_HEADING = re.compile(r'^\s*([A-Za-z_][\w ]*):\s*"?([\w.\-]+)"?\s*$')
+ALIGNED_MISSING = {"none", "nan", "null", "-", "--", "n/a"}
 DOCUMENT_SUFFIXES = {".pdf", ".txt"}
 BUILD_DIRS = {"output", "build", "_build", "dist", "target"}
 MEAN_HEADER = re.compile(r"mean|average|avg|平均|均值", re.I)
@@ -146,10 +149,98 @@ def _path_labels(rel: str) -> list[str]:
     return [p.stem] + ([p.parent.name] if p.parent.name else [])
 
 
+def _aligned_row(line: str, columns: list[str], indexed: bool) -> tuple[list[str], dict[str, float]] | None:
+    """(row name words, values by column), or None when the line does not fit under these columns.
+
+    With index names on their own line, pandas may leave trailing columns out of a row. Without them, the row must fill
+    the columns, whose first may be the row's name: model acc f1 / alpha 0.9 0.8."""
+    words = re.findall(r"\[[^\]]*\]|\S+", line)
+    start = next((k for k, w in enumerate(words) if NUMBER.fullmatch(w)), 0)
+    if not start:
+        return None
+    lead, tail = words[:start], words[start:]
+    if indexed and len(tail) <= len(columns):
+        names = columns[:len(tail)]
+    elif not indexed and len(tail) == len(columns):
+        names = columns
+    elif not indexed and len(tail) == len(columns) - len(lead):
+        names = columns[len(lead):]
+    else:
+        return None
+    values: dict[str, float] = {}
+    for name, word in zip(names, tail):
+        if NUMBER.fullmatch(word):
+            values[name] = float(word.replace("−", "-"))
+        elif not word.startswith("[") and word.lower() not in ALIGNED_MISSING:
+            return None
+    return (lead, values) if len(values) >= 2 else None
+
+
+def _aligned_tables(lines: list[str]) -> dict[int, tuple[tuple[str, ...], list[str], dict[str, float]]]:
+    """Printed tables: a line of column names, rows below it, and headings above that say what they measure.
+
+        Metric: "auroc"
+        split_name  scores_test
+                    mean   t_pm    std
+        lgbm  base  0.877  0.005  0.004
+
+    Returns line index -> (heading path, row name words, values by column). Position in a line cannot tell which
+    split or metric a number is; these names can, so such a row is read as a record rather than as free text."""
+    out: dict[int, tuple[tuple[str, ...], list[str], dict[str, float]]] = {}
+    section, i = "", 0
+    while i < len(lines):
+        heading = ALIGNED_HEADING.match(lines[i])
+        if heading:
+            section = heading[2]
+        columns = lines[i].split()
+        if len(columns) < 2 or not all(ALIGNED_COLUMN.fullmatch(w) for w in columns):
+            i += 1
+            continue
+        j = i + 1
+        # pandas prints the index names on a line of their own between the columns and the rows.
+        indexed = j < len(lines) and bool(lines[j].split()) and all(ALIGNED_COLUMN.fullmatch(w) for w in lines[j].split())
+        if indexed:
+            j += 1
+        rows, level = [], ""
+        while j < len(lines):
+            parsed = _aligned_row(lines[j], columns, indexed)
+            if parsed is None:
+                break
+            lead, values = parsed
+            if not lines[j][:1].isspace() and len(lead) >= 2:  # pandas prints a repeated outer index only once
+                level, lead = lead[0], lead[1:]
+            rows.append((j, (level, lead, values)))
+            j += 1
+        if len(rows) < 2:
+            i += 1
+            continue
+        above = lines[i - 1].split() if i else []
+        sub = above[-1] if 1 <= len(above) <= 2 and ALIGNED_COLUMN.fullmatch(above[-1]) else ""
+        for n, (lvl, lead, values) in rows:
+            out[n] = (tuple(x for x in (section, sub, lvl) if x), lead, values)
+        i = j
+    return out
+
+
 def _index_text(idx: Index, rel: str, text: str, **where: Any) -> None:
     """Numbers in free text: key=value lines by key, anything else by its position in the line."""
     scope = f"p{where['page']}" if where.get("page") else f"c{where['cell']}" if where.get("cell") is not None else ""
-    for i, line in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    # A paper's table has no such layout worth trusting: PDF text is a document, not a saved record.
+    aligned = _aligned_tables(lines) if not where.get("page") else {}
+    for i, line in enumerate(lines, 1):
+        if i - 1 in aligned:
+            path, lead, values = aligned[i - 1]
+            labels = _label_tokens(lead + list(path) + _path_labels(rel))
+            for column, value in values.items():
+                at = dict(where)
+                if "cell" in where:
+                    pointer = f"cell {where['cell']} 输出第{i}行/{column}"
+                else:
+                    pointer = f"line {i}/{column}"
+                    at["line"] = i
+                idx.add(Entry(rel, pointer, value, column, labels, path + (str(i), column), values, seq=i, **at))
+            continue
         if len(line) > MAX_TEXT_LINE or not any(ch.isdigit() for ch in line):
             continue
         named = NAME_NUMBER.match(line)
@@ -244,7 +335,7 @@ def label_score(claim_tokens: set[str], entry: Entry) -> float:
         for u in entry.labels:
             if u in used:
                 continue
-            if (len(t) == 1 and u.startswith(t)) or (len(t) >= 5 and len(u) >= 5 and _common_prefix(t, u) >= 5):
+            if (_abbreviates(t, u)) or (len(t) >= 5 and len(u) >= 5 and _common_prefix(t, u) >= 5):
                 score += 0.5
                 used.add(u)
                 break
@@ -260,8 +351,13 @@ def _common_prefix(a: str, b: str) -> int:
     return n
 
 
+def _abbreviates(t: str, u: str) -> bool:
+    """"E" can stand for "endpoint". "2" cannot stand for "25": a digit is a value, not the start of a word."""
+    return len(t) == 1 and not t.isdigit() and u.startswith(t)
+
+
 def _token_matches(t: str, u: str) -> bool:
-    return t == u or (len(t) == 1 and u.startswith(t)) or (len(t) >= 5 and len(u) >= 5 and _common_prefix(t, u) >= 5)
+    return t == u or _abbreviates(t, u) or (len(t) >= 5 and len(u) >= 5 and _common_prefix(t, u) >= 5)
 
 
 def _about_row(name: str, ctoks: set[str]) -> bool:
@@ -344,7 +440,7 @@ def _usable_for(e: Entry, report: str) -> bool:
     """Can this entry be evidence for this report? A document built from the report would only repeat it: a wrong
     number in a .tex compiles into the PDF and then "verifies". LaTeX is what produces PDFs, so a LaTeX report takes
     no documents at all. Another report may cite a document (an audit of a paper), but not its own output."""
-    if not e.text or not is_document(e.path):
+    if not is_document(e.path):
         return True
     doc, source = PurePosixPath(e.path), PurePosixPath(report)
     if source.suffix.lower() == ".tex":
@@ -515,7 +611,8 @@ def _cell_votes(c: Any, idx: Index) -> frozenset:
         seen = set()
         for sc in scale_options(scale):
             target, places = scaled_target(c.value, c.places, sc)
-            hits = [e for e in idx.matching(target, places) if _names_this_row(e, ctoks, idx) and _usable_for(e, report)]
+            hits = [e for e in idx.matching(target, places)
+                    if _names_this_row(e, ctoks, idx) and _usable_for(e, report) and not _describes_another(c, e)]
             if _low_information(c):  # a small count matches almost anything, so an abbreviation cannot name its row
                 hits = [e for e in hits if ctoks & e.labels]
             hits = names_row(c, hits)
@@ -525,11 +622,24 @@ def _cell_votes(c: Any, idx: Index) -> frozenset:
 
 
 def names_row(c: Any, entries: list[Entry]) -> list[Entry]:
-    """A word from the first column's header applies to every row, so it can only choose among records that name this one."""
+    """A word from the first column's header applies to every row, so it can only choose among records that name this one.
+
+    A row told apart by a number is that number: "temperature 0.2" is not a record of 0.25, whatever else they share."""
+    own = set(tokens(c.context["row"]))
+    # A leading integer before words is a row number, "1 animal", not part of what the row measures.
+    numbers = {t for t in tokens(re.sub(r"^\d+\s+(?=\D)", "", c.context["row"])) if t.isdigit()}
+    if numbers:
+        entries = [e for e in entries if numbers <= e.labels]
     if not c.context.get("scope"):
         return entries
-    own = set(tokens(c.context["row"]))
     return [e for e in entries if _matched(own, e)]
+
+
+def _describes_another(c: Any, e: Entry) -> bool:
+    """In a record with a mean, t_int_l and std describe that mean. They answer only a column that asks for them by name."""
+    if not e.keys or e.keys[-1].lower() in STATS or not any(str(k).lower() in STATS for k in (e.parent or {})):
+        return False
+    return e.keys[-1].lower() not in tokens(c.context["column"])
 
 
 def _low_information(c: Any) -> bool:
@@ -710,10 +820,17 @@ def _pivot_fits(c: Any, e: Entry | None) -> bool:
     return any(_rounds_to(e.value, *scaled_target(c.value, c.places, sc)) for sc in scale_options(c.context.get("scale", "1")))
 
 
+SPREAD_FIELDS = ("std", "stdev", "sd", "stderr")
+
+
+def has_stored_spread(e: Entry) -> bool:
+    return any(str(k).lower() in SPREAD_FIELDS and isinstance(v, (int, float)) for k, v in (e.parent or {}).items())
+
+
 def stored_spread_disagrees(e: Entry, shown: str, scale: str) -> tuple[str, float] | None:
     """The report writes "0.72 ± 0.09" and the record stores its own spread next to the mean."""
     for k, v in (e.parent or {}).items():
-        if str(k).lower() in ("std", "stdev", "sd", "stderr") and isinstance(v, (int, float)):
+        if str(k).lower() in SPREAD_FIELDS and isinstance(v, (int, float)):
             parsed = Decimal(shown)
             target, places = scaled_target(parsed, max(0, -parsed.as_tuple().exponent), scale)
             return None if _rounds_to(float(v), target, places) else (str(k), float(v))

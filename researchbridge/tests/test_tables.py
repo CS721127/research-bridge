@@ -841,6 +841,107 @@ def test_saved_log_lines_are_found_by_name_and_shape(tmp_path: Path) -> None:
     assert {f.status for f in ch.findings if f.check == "table_value"} == {VERIFIED}
 
 
+VECTOR_REPORT = """Vector testing report
+Metric: "auroc"
+split_name        scores_valid
+                  mean   t_pm t_int_l   std                  values
+model_name feature_name
+lgbm       alpha  0.700 0.010   0.690 0.009  [0.70 0.71 0.69 0.70]
+           beta   0.650 0.020   0.630 0.015  [0.65 0.66 0.64 0.65]
+           gamma  0.600 0.030   0.570 0.025  [0.60 0.62 0.58 0.60]
+split_name        scores_test
+                  mean   t_pm t_int_l   std                  values
+model_name feature_name
+lgbm       alpha  0.810 0.005   0.805 0.004  [0.81 0.81 0.80 0.81]
+           beta   0.770 0.006   0.764 0.005  [0.77 0.77 0.76 0.77]
+           gamma  0.730 0.007   0.723 0.006  [0.73 0.73 0.72 0.73]
+Metric: "accuracy"
+split_name        scores_test
+                  mean   t_pm t_int_l   std                  values
+model_name feature_name
+lgbm       alpha  0.510 0.015   0.495 0.014  [0.51 0.51 0.50 0.51]
+           beta   0.470 0.016   0.454 0.015  [0.47 0.47 0.46 0.47]
+           gamma  0.430 0.017   0.413 0.016  [0.43 0.43 0.42 0.43]
+"""
+
+
+def sectioned_project(root: Path, rows: list[str]) -> None:
+    (root / "results").mkdir()
+    (root / "results" / "demo_baselines.txt").write_text(VECTOR_REPORT, encoding="utf-8")
+    _w(root / "report.md", "| | mean $\\pm$ std |\n|---|---|\n| **Demo** | **AUROC** |\n" + "\n".join(rows) + "\n")
+
+
+def test_latex_spread_is_read_and_section_rows_are_not_claims(tmp_path: Path) -> None:
+    sectioned_project(tmp_path, ["| alpha | 0.810 $\\pm$ 0.004 |", "| beta | 0.770 $\\pm$ 0.005 |"])
+    claims, unextracted = extract(ingest(tmp_path), ["report.md"])
+    assert [(str(c.value), c.context["std"], c.context["group"]) for c in claims] == [("0.810", "0.004", "AUROC"), ("0.770", "0.005", "AUROC")]
+    assert not unextracted
+
+
+def test_sectioned_report_is_read_by_metric_split_and_column(tmp_path: Path) -> None:
+    sectioned_project(tmp_path, ["| alpha | 0.810 $\\pm$ 0.004 |", "| beta | 0.770 $\\pm$ 0.005 |", "| gamma | 0.730 $\\pm$ 0.006 |"])
+    _, ch = check(tmp_path)
+    found = [f for f in ch.findings if f.check == "table_value"]
+    assert {f.status for f in found} == {VERIFIED}
+    assert all(e.locator.pointer.endswith("/mean") for f in found for e in f.evidence if e.locator.path != "report.md")
+
+
+def test_spread_from_another_split_is_a_conflict(tmp_path: Path) -> None:
+    """A test mean with the validation split's std: the mean is right and the cell is not."""
+    sectioned_project(tmp_path, ["| alpha | 0.810 $\\pm$ 0.009 |", "| beta | 0.770 $\\pm$ 0.015 |", "| gamma | 0.730 $\\pm$ 0.006 |"])
+    claims, ch = check(tmp_path)
+    by_row = {c.context["row"]: next(f.status for f in ch.findings if f.claim_id == c.id) for c in claims}
+    assert by_row == {"alpha": CONFLICTING, "beta": CONFLICTING, "gamma": VERIFIED}
+
+
+def test_wrong_mean_in_a_mapped_section_is_a_conflict(tmp_path: Path) -> None:
+    sectioned_project(tmp_path, ["| alpha | 0.810 $\\pm$ 0.004 |", "| beta | 0.770 $\\pm$ 0.005 |", "| gamma | 0.750 $\\pm$ 0.006 |"])
+    claims, ch = check(tmp_path)
+    assert next(f.status for f in ch.findings if f.claim_id == claims[2].id) == CONFLICTING
+
+
+def test_one_section_cannot_borrow_another_metric(tmp_path: Path) -> None:
+    """The numbers are all in the file, under accuracy. The section says AUROC."""
+    sectioned_project(tmp_path, ["| alpha | 0.510 $\\pm$ 0.004 |", "| beta | 0.470 $\\pm$ 0.005 |", "| gamma | 0.430 $\\pm$ 0.006 |"])
+    _, ch = check(tmp_path)
+    assert VERIFIED not in {f.status for f in ch.findings if f.check == "table_value"}
+
+
+def test_a_mean_does_not_map_to_the_interval_beside_it(tmp_path: Path) -> None:
+    sectioned_project(tmp_path, ["| alpha | 0.805 $\\pm$ 0.004 |", "| beta | 0.764 $\\pm$ 0.005 |", "| gamma | 0.723 $\\pm$ 0.006 |"])
+    _, ch = check(tmp_path)
+    assert VERIFIED not in {f.status for f in ch.findings if f.check == "table_value"}
+
+
+def test_a_column_can_ask_for_a_record_field_by_name(tmp_path: Path) -> None:
+    (tmp_path / "out.txt").write_text(VECTOR_REPORT, encoding="utf-8")
+    _w(tmp_path / "report.md", table(["方法", "std"], [["alpha", "0.004"], ["beta", "0.005"], ["gamma", "0.006"]]))
+    claims, ch = check(tmp_path)
+    assert {f.status for f in ch.findings if f.check == "table_value"} != {INSUFFICIENT}
+
+
+def test_a_measurement_cannot_name_a_row(tmp_path: Path) -> None:
+    _w(tmp_path / "report.md", table(["rnn", "transformer"], [["0.643 ± 0.004", "0.646 ± 0.003"]]))
+    claims, unextracted = extract(ingest(tmp_path), ["report.md"])
+    assert not claims and [u.text for u in unextracted] == ["0.643 ± 0.004", "0.646 ± 0.003"]
+
+
+def test_a_number_in_a_row_name_must_match_whole(tmp_path: Path) -> None:
+    (tmp_path / "out.txt").write_text(
+        "name mean std\ntemp_0.25 0.866 0.003\ntemp_1.0 0.863 0.004\ntemp_4.0 0.839 0.002\n", encoding="utf-8")
+    _w(tmp_path / "report.md", table(["temperature", "auroc"], [["0.2", "0.866"], ["1.0", "0.863"], ["4.0", "0.839"]]))
+    claims, ch = check(tmp_path)
+    by_row = {c.context["row"]: next(f.status for f in ch.findings if f.claim_id == c.id) for c in claims}
+    assert by_row["1.0"] == VERIFIED and by_row["4.0"] == VERIFIED and by_row["0.2"] == INSUFFICIENT
+
+
+def test_printed_table_in_a_latex_project_is_still_not_evidence_when_it_is_a_document(tmp_path: Path) -> None:
+    (tmp_path / "out.txt").write_text("name mean std\nalpha 0.91 0.01\nbeta 0.82 0.02\n", encoding="utf-8")
+    _w(tmp_path / "report.tex", "\\begin{tabular}{ll}\nname & score \\\\\n\\midrule\nalpha & 0.91 \\\\\nbeta & 0.82 \\\\\n\\end{tabular}\n")
+    _, ch = check(tmp_path, "report.tex")
+    assert VERIFIED not in {f.status for f in ch.findings if f.check == "table_value"}
+
+
 def test_header_scope_cannot_name_a_row_alone(tmp_path: Path) -> None:
     (tmp_path / "summary.txt").write_text("ensemble [(94, 1, 2)]\nensemble [(87, 1, 2)]\n", encoding="utf-8")
     _w(tmp_path / "report.md", table(["配置（ensemble）", "正确"], [["normalize", 94], ["views", 87]]))
