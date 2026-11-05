@@ -19,7 +19,7 @@ services/api/.venv/bin/python -m researchbridge.evaluate
 | synthetic/dev | 113 | 25 个手写场景，部分有意超出规则能力 | `researchbridge/evals/synthetic.py`（入库） |
 | real/dev | 783 | 三个真实项目的表格 727 格，加 56 个内存植入错误 | `var/researchbridge/labels/`（不入库） |
 
-**目前没有留出集。** 所有案例都已用于修改规则。下一次样本外测量需要一个未用过的项目。
+**目前没有留出集。** 所有案例都已用于修改规则。下一次样本外测量需要一个未用过、且含实验结果的项目。`Byzantine_Federated` 试过，它是学习资料，没有运行记录，不能用（见开发日志 2026-11-05）。
 
 真实标注引用私有研究结果，留在 git 之外，因此**不在版本控制的保护下**。`_build_labels.py` 和 `_build_unseen.py` 与标注放在同一目录，可重新生成。
 
