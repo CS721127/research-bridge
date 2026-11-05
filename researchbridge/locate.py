@@ -22,6 +22,8 @@ HEX_NAME = re.compile(r"^[0-9a-f]{12,}$")  # per-sample records named by hash, n
 MAX_INDEX_BYTES = 5 * 1024 * 1024
 MAX_LABEL_CHARS = 32  # a short string beside a number names the record; a long one is a free-text note
 MAX_TEXT_LINE = 600  # longer lines are dumps, not statements of a result
+# "ensemble@hierarchy:32 [(47, 1, 10), ...": the number is part of the name of what the line reports.
+NAME_NUMBER = re.compile(r"^\s*[\w@.+\-]*[:=]\d+(?=\s+[\[({])")
 NUMBER = re.compile(r"(?<![\w.\-/])[-−]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?(?![\w/]|\.\d)")
 KEY_VALUE = re.compile(r"([A-Za-z_][\w.\-]*)\s*[:=]\s*$")
 DOCUMENT_SUFFIXES = {".pdf", ".txt"}
@@ -64,6 +66,7 @@ class Index:
     located: dict[tuple[str, str, frozenset[str]], list[Entry]] = field(default_factory=dict)  # entries_for cache
     voted: dict[tuple, frozenset] = field(default_factory=dict)  # _cell_votes cache; cleared when a value changes
     by_label: dict[str, list[Entry]] = field(default_factory=dict)
+    by_segment: dict[str, set[str]] = field(default_factory=dict)  # JSON key -> files using it; see infer_pivots
     rivals: dict[frozenset[str], set[str]] = field(default_factory=dict)  # see _note_rivals
     files: int = 0
     entries: int = 0
@@ -74,6 +77,9 @@ class Index:
         self.by_path.setdefault(e.path, []).append(e)
         for t in e.labels:
             self.by_label.setdefault(t, []).append(e)
+        for k in e.keys:
+            if not k.isdigit():
+                self.by_segment.setdefault(k.lower(), set()).add(e.path)
         self.entries += 1
 
     def matching(self, target: Decimal, places: int) -> list[Entry]:
@@ -146,12 +152,16 @@ def _index_text(idx: Index, rel: str, text: str, **where: Any) -> None:
     for i, line in enumerate(text.splitlines(), 1):
         if len(line) > MAX_TEXT_LINE or not any(ch.isdigit() for ch in line):
             continue
-        found = list(NUMBER.finditer(line))
+        named = NAME_NUMBER.match(line)
+        name_end = named.end() if named else 0
+        found = [m for m in NUMBER.finditer(line) if m.start() >= name_end]
         if not found:
             continue
         file_names = _path_labels(rel)
-        whole = _label_tokens([NUMBER.sub(" ", line)] + file_names)
-        own = _label_tokens([NUMBER.sub(" ", line)])
+        body = line[name_end:]
+        name = line[:name_end]
+        whole = _label_tokens([name, NUMBER.sub(" ", body)] + file_names)
+        own = _label_tokens([name, NUMBER.sub(" ", body)])
         # In a table row the name comes first. Words after a number describe something else.
         lead = _label_tokens([line[:found[0].start()]] + file_names)
         for k, m in enumerate(found, 1):
@@ -159,7 +169,8 @@ def _index_text(idx: Index, rel: str, text: str, **where: Any) -> None:
             if not math.isfinite(value):
                 continue
             key = KEY_VALUE.search(line[:m.start()])
-            leaf, kind = (key[1], "kv") if key else (f"{scope}#{k}", "nth")
+            # The count of numbers is part of the position: a line of another shape is another kind of record.
+            leaf, kind = (key[1], "kv") if key else (f"{scope}#{k}/{len(found)}", "nth")
             labels = whole if key else lead
             at = dict(where)
             if "page" in where:
@@ -344,7 +355,7 @@ def _usable_for(e: Entry, report: str) -> bool:
 def claim_tokens(c: Any) -> set[str]:
     # Parentheticals in a column group ("StyTr2 (primary)") describe the role, not the row.
     group = re.sub(r"\(.*?\)", " ", c.context.get("group", ""))
-    return set(tokens(c.context["row"])) | set(tokens(group))
+    return set(tokens(c.context["row"])) | set(tokens(group)) | set(tokens(c.context.get("scope", "")))
 
 
 def infer_column_maps(claims: list[Any], idx: Index) -> dict[tuple[str, int], dict[str, Any]]:
@@ -392,13 +403,19 @@ def _choose_location(votes: Counter, cs: list[Any], idx: Index) -> dict[str, Any
         if v == n:
             tied.setdefault(path, []).append((tpl, sc))
     tied = {p: _prefer_single_valued(ts, p, cs, idx) for p, ts in tied.items()}
-    usable = sorted((p for p, ts in tied.items() if len(ts) == 1), key=_source_rank)
+    usable = sorted((p for p, ts in tied.items() if len(ts) == 1 and _independent(p, *ts[0], cs, idx)), key=_source_rank)
     if not usable:
         return None
     tpl, sc = tied[usable[0]][0]
+    informative = any(not _low_information(c) and (usable[0], tpl, sc) in _cell_votes(c, idx) for c in cs)
+    # Small counts agree with something somewhere: without a real number among them, a bare majority proves nothing.
+    if not informative and n < len(cs) - 1 and n * 3 < len(cs) * 2:
+        return None
     if tpl.startswith("text:") and not _reads_like_a_table(usable[0], tpl, sc, n, cs, idx):
         return None
     m = {"path": usable[0], "template": tpl, "scale": sc, "support": n, "rows": len(cs), "also": usable[1:]}
+    # Agreement on a couple of small counts cannot tell a wrong cell from a wrong column.
+    m["can_contradict"] = n >= 3 or informative
     m["condition"] = _infer_condition(cs, idx, m)
     precise: Counter = Counter()  # small integers coincide everywhere, so they cannot show a second record; 1314 can
     for c in cs:
@@ -406,6 +423,18 @@ def _choose_location(votes: Counter, cs: list[Any], idx: Index) -> dict[str, Any
             precise.update(_cell_votes(c, idx))
     m["alternates"] = _alternates(votes, precise, m, n)
     return m
+
+
+def _independent(path: str, tpl: str, sc: str, cs: list[Any], idx: Index) -> bool:
+    """Agreement across rows must come from different records. Two rows holding the same number that both match one
+    record (shared word "ensemble", value 7) are one coincidence, not two votes for what the column means."""
+    records = set()
+    for c in cs:
+        if not c.value:
+            continue
+        target, places = scaled_target(c.value, c.places, sc)
+        records |= {(e.path, e.pointer) for e in entries_for(idx, path, tpl, claim_tokens(c)) if _rounds_to(e.value, target, places)}
+    return len(records) >= 2
 
 
 def _note_rivals(claims: list[Any], idx: Index) -> None:
@@ -487,9 +516,24 @@ def _cell_votes(c: Any, idx: Index) -> frozenset:
         for sc in scale_options(scale):
             target, places = scaled_target(c.value, c.places, sc)
             hits = [e for e in idx.matching(target, places) if _names_this_row(e, ctoks, idx) and _usable_for(e, report)]
+            if _low_information(c):  # a small count matches almost anything, so an abbreviation cannot name its row
+                hits = [e for e in hits if ctoks & e.labels]
+            hits = names_row(c, hits)
             seen |= {(family(e.path, ctoks), template(e, ctoks), sc) for e in label_hits(ctoks, hits)}
         idx.voted[key] = frozenset(seen)
     return idx.voted[key]
+
+
+def names_row(c: Any, entries: list[Entry]) -> list[Entry]:
+    """A word from the first column's header applies to every row, so it can only choose among records that name this one."""
+    if not c.context.get("scope"):
+        return entries
+    own = set(tokens(c.context["row"]))
+    return [e for e in entries if _matched(own, e)]
+
+
+def _low_information(c: Any) -> bool:
+    return c.places <= 0 and abs(c.value) < 100
 
 
 def _prefer_single_valued(tied: list[tuple[str, str]], path: str, cs: list[Any], idx: Index) -> list[tuple[str, str]]:
@@ -583,6 +627,89 @@ def infer_aggregate_columns(claims: list[Any], idx: Index, maps: dict[tuple[str,
     return out
 
 
+def _column_name(header: str) -> str:
+    return re.sub(r"[（(].*?[）)]", "", re.sub(r"[*`]", "", header)).strip().lower()
+
+
+def infer_pivots(claims: list[Any], idx: Index) -> dict[str, dict[str, Any]]:
+    """Transposed tables: | | v1 | v2 | with one metric per row, stored as /v1/net, /v2/net.
+
+    The column headers must be keys of one result file, and every number in a row must match one field across all
+    columns. Most fields also have to differ between columns somewhere, or the row says nothing. A number that does
+    not fit gives no mapping at all, never a conflict: one bad fit cannot tell a wrong report from a wrong field."""
+    by_table: dict[str, list[Any]] = {}
+    for c in claims:
+        by_table.setdefault(c.context["table"], []).append(c)
+    out: dict[str, dict[str, Any]] = {}
+    for table_claims in by_table.values():
+        names = {_column_name(c.context["column"]) for c in table_claims}
+        if len(names) < 2 or len(names) > 8 or not all(n in idx.by_segment for n in names):
+            continue
+        files = set.intersection(*(idx.by_segment[n] for n in names))
+        ranked = []
+        for path in sorted(p for p in files if _usable_for_pivot(p, table_claims[0].locator.path)):
+            mapping = _pivot_file(path, names, table_claims, idx)
+            if mapping:
+                ranked.append((mapping["varied"], len(mapping["cells"]), path, mapping))
+        ranked.sort(key=lambda r: (-r[0], -r[1], r[2]))
+        if ranked and (len(ranked) == 1 or ranked[0][:2] != ranked[1][:2]):
+            out.update(ranked[0][3]["cells"])
+    return out
+
+
+def _usable_for_pivot(path: str, report: str) -> bool:
+    return PurePosixPath(path).stem != PurePosixPath(report).stem
+
+
+def _pivot_file(path: str, names: set[str], cs: list[Any], idx: Index) -> dict[str, Any] | None:
+    fields: dict[tuple[str, ...], dict[str, Entry]] = {}
+    for e in idx.by_path[path]:
+        for i, k in enumerate(e.keys):
+            if k.lower() in names:
+                fields.setdefault(e.keys[:i] + ("*",) + e.keys[i + 1:], {})[k.lower()] = e
+                break
+    slots: dict[tuple[str, int], list[Any]] = {}
+    for c in cs:
+        slots.setdefault((c.context["row"], c.context.get("part", 0)), []).append(c)
+    shallowest: dict[str, int] = {}
+    for f in fields:
+        shallowest[f[-1]] = min(len(f), shallowest.get(f[-1], len(f)))
+    chosen: dict[tuple[str, int], tuple[str, ...]] = {}
+    for slot, cells in slots.items():
+        if len(cells) < 2:
+            continue
+        fits = [f for f, by_col in fields.items() if all(_pivot_fits(c, by_col.get(_column_name(c.context["column"]))) for c in cells)]
+        # A deeper field of the same name is another subset (/v1/subset/net), not a copy of /v1/net.
+        fits = [f for f in fits if not meaning_mismatch(slot[0], f[-1]) and len(f) == shallowest[f[-1]]]
+        if not fits:
+            continue
+        depth = min(len(f) for f in fits)
+        fits = [f for f in fits if len(f) == depth]
+        if len(fits) == 1:
+            chosen[slot] = fits[0]
+    uses = Counter(chosen.values())
+    chosen = {slot: f for slot, f in chosen.items() if uses[f] == 1}
+    # One table reports one kind of record: a row that only fits under another parent fits by coincidence.
+    parents = Counter(f[:-1] for f in chosen.values()).most_common(2)
+    if not parents or (len(parents) == 2 and parents[0][1] == parents[1][1]):
+        return None
+    chosen = {slot: f for slot, f in chosen.items() if f[:-1] == parents[0][0]}
+    varied = sum(1 for slot in chosen if len({c.value for c in slots[slot]}) > 1)
+    if varied < 2 or len(chosen) * 2 < len(slots):
+        return None
+    cells = {}
+    for slot, f in chosen.items():
+        for c in slots[slot]:
+            cells[c.id] = {"entry": fields[f][_column_name(c.context["column"])], "path": path, "template": "/" + "/".join(f), "rows": len(chosen)}
+    return {"varied": varied, "cells": cells}
+
+
+def _pivot_fits(c: Any, e: Entry | None) -> bool:
+    if e is None:
+        return False
+    return any(_rounds_to(e.value, *scaled_target(c.value, c.places, sc)) for sc in scale_options(c.context.get("scale", "1")))
+
+
 def stored_spread_disagrees(e: Entry, shown: str, scale: str) -> tuple[str, float] | None:
     """The report writes "0.72 ± 0.09" and the record stores its own spread next to the mean."""
     for k, v in (e.parent or {}).items():
@@ -604,6 +731,7 @@ METRICS = {"precision": ("precision", "精确率", "查准率"), "recall": ("rec
            "accuracy": ("accuracy", "acc", "top1", "准确率"), "auroc": ("auroc", "auc", "roc"), "mae": ("mae",), "rmse": ("rmse",),
            "mse": ("mse",), "loss": ("loss", "损失"), "spearman": ("spearman",), "pearson": ("pearson",), "lpips": ("lpips",),
            "ssim": ("ssim",), "psnr": ("psnr",)}
+OUTCOMES = {"correct": ("correct", "正确"), "wrong": ("wrong", "错"), "abstained": ("abstain", "abstained", "abstention", "reject", "rejected", "拒")}
 HYPERPARAMETERS = {"momentum", "dropout", "lr", "decay", "seed", "temperature", "epochs", "warmup", "beta1", "beta2"}
 
 
@@ -619,6 +747,9 @@ def meaning_mismatch(header: str, location: str) -> tuple[str, str] | None:
         said, found = _named(header, vocabulary), _named(location, vocabulary)
         if said and found and not said & found:
             return label, f"列标题指{'、'.join(sorted(said))}，映射到的位置是{'、'.join(sorted(found))}"
+    said, found = _named(header, OUTCOMES), _named(location, OUTCOMES)
+    if said and found and not said & found:
+        return "计数", f"列标题指{'、'.join(sorted(said))}，映射到的字段是{'、'.join(sorted(found))}"
     said = _named(header, METRICS)
     found = HYPERPARAMETERS & set(tokens(location))
     if said and found and not _named(location, METRICS):

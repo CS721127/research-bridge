@@ -718,3 +718,141 @@ def test_second_record_is_compared_even_when_only_the_mapped_file_has_the_condit
     assert list(ch.col_maps.values())[0]["condition"] == {"backbone": "'netx'"}
     assert status_of(ch, "gamma", "收益") == CONFLICTING
     assert status_of(ch, "alpha", "收益") == VERIFIED
+
+
+# ---- found by the third held-out measurement: engineering docs, not paper tables
+
+
+def test_cell_with_several_numbers_checks_each(tmp_path: Path) -> None:
+    _w(tmp_path / "out.json", {"alpha": {"right": 85, "wrong": 7, "abstain": 10}, "beta": {"right": 87, "wrong": 5, "abstain": 12},
+                               "gamma": {"right": 93, "wrong": 2, "abstain": 7}})
+    _w(tmp_path / "report.md", table(["配置", "right/wrong/abstain"], [["alpha", "85/7/10"], ["beta", "87/5/12"], ["gamma", "93/2/7"]]))
+    claims, ch = check(tmp_path)
+    alpha = [c for c in claims if c.context["row"] == "alpha"]
+    assert [int(c.value) for c in alpha] == [85, 7, 10] and {c.context["cell"] for c in alpha} == {1}
+    assert all(f.status == VERIFIED for f in ch.findings if f.check == "table_value")
+
+
+def test_one_wrong_number_in_a_cell_is_not_verified(tmp_path: Path) -> None:
+    _w(tmp_path / "out.json", {"alpha": {"right": 85.5, "wrong": 7.5}, "beta": {"right": 87.5, "wrong": 5.5}, "gamma": {"right": 93.5, "wrong": 2.5}})
+    _w(tmp_path / "report.md", table(["配置", "right/wrong"], [["alpha", "85.5/7.5"], ["beta", "87.5/5.5"], ["gamma", "93.5/9.5"]]))
+    claims, ch = check(tmp_path)
+    by_id = {f.claim_id: f.status for f in ch.findings}
+    gamma = {int(c.context["part"]): by_id[c.id] for c in claims if c.context["row"] == "gamma"}
+    assert gamma == {0: VERIFIED, 1: CONFLICTING}
+
+
+def test_names_and_dates_are_not_number_lists(tmp_path: Path) -> None:
+    _w(tmp_path / "report.md", table(["方法", "日期", "说明", "分数"], [["a", "2026-11-01", "230 L1", "0.5"], ["b", "11/01/2026", "16GB", "0.6"]]))
+    files = ingest(tmp_path)
+    claims, unextracted = extract(files, ["report.md"])
+    assert {str(c.value) for c in claims} == {"0.5", "0.6"}
+    assert "16GB" not in {u.text for u in unextracted}
+
+
+def test_bare_decimal_is_a_number(tmp_path: Path) -> None:
+    _w(tmp_path / "report.md", table(["方法", "分数"], [["a", ".7792"], ["b", "**.125**"]]))
+    claims, _ = extract(ingest(tmp_path), ["report.md"])
+    assert {(str(c.value), c.places) for c in claims} == {("0.7792", 4), ("0.125", 3)} or {(str(c.value), c.places) for c in claims} == {(".7792", 4), (".125", 3)}
+
+
+def test_numeric_first_column_names_the_row(tmp_path: Path) -> None:
+    _w(tmp_path / "report.md", table(["训练条数", "F1", "覆盖率"], [[20, "0.826", "76.69%"], [50, "0.992", "98.31%"]]))
+    claims, unextracted = extract(ingest(tmp_path), ["report.md"])
+    assert [(c.context["row"], c.context["col"]) for c in claims][:2] == [("20", 1), ("20", 2)] and not unextracted
+
+
+def test_a_number_nobody_checked_is_listed(tmp_path: Path) -> None:
+    _w(tmp_path / "report.md", table(["方法", "说明", "分数"], [["a", "跑了 12 次", "0.5"]]))
+    _, unextracted = extract(ingest(tmp_path), ["report.md"])
+    assert [u.text for u in unextracted] == ["跑了 12 次"] and unextracted[0].pointer.startswith("第2列")
+
+
+def test_one_record_cannot_vote_for_two_rows(tmp_path: Path) -> None:
+    """Two rows sharing the word "ensemble" and the value 7 once verified against an unrelated later model."""
+    _w(tmp_path / "later.json", {"reports": {"ensemble": {"abstained": 7.5}}})
+    _w(tmp_path / "report.md", table(["策略", "分错分支"], [["ensemble accepted", "7.5"], ["single sparse", "0.5"], ["ensemble leaf", "7.5"]]))
+    _, ch = check(tmp_path)
+    assert all(f.status == INSUFFICIENT for f in ch.findings if f.check == "table_value")
+
+
+def test_small_counts_do_not_trust_an_abbreviation(tmp_path: Path) -> None:
+    _w(tmp_path / "batch.json", {"rows": [{"name": "batch", "size": 3}, {"name": "beta", "size": 4}]})
+    _w(tmp_path / "report.md", table(["方法", "错"], [["A 基线", 3], ["B 基线", 3], ["C 基线", 4]]))
+    _, ch = check(tmp_path)
+    assert not [f for f in ch.findings if f.check == "table_value" and f.status == VERIFIED]
+
+
+def test_bare_majority_of_small_counts_gives_no_mapping(tmp_path: Path) -> None:
+    _w(tmp_path / "out.json", {"reports": {"alpha": {"wrong": 3}, "beta": {"wrong": 5}, "gamma": {"wrong": 4}, "delta": {"wrong": 9}, "eps": {"wrong": 8}}})
+    _w(tmp_path / "report.md", table(["方法", "n"], [["alpha", 3], ["beta", 5], ["gamma", 4], ["delta", 2], ["eps", 1]]))
+    _, ch = check(tmp_path)
+    assert not [f for f in ch.findings if f.check == "table_value" and f.status in (VERIFIED, CONFLICTING)]
+
+
+def test_meaning_of_counts_is_checked(tmp_path: Path) -> None:
+    _w(tmp_path / "out.json", {"alpha": {"abstained": 7.5}, "beta": {"abstained": 6.5}, "gamma": {"abstained": 5.5}})
+    _w(tmp_path / "report.md", table(["方法", "错误数"], [["alpha", "7.5"], ["beta", "6.5"], ["gamma", "5.5"]]))
+    _, ch = check(tmp_path)
+    assert {f.status for f in ch.findings if f.check == "table_value"} == {INSUFFICIENT}
+
+
+def pivot_project(tmp_path: Path, net_v2: str = "29") -> Path:
+    _w(tmp_path / "score.json", {"v1": {"net": 29, "wrong": 3, "right": 34, "subset": {"wrong": 3}},
+                                 "v2": {"net": 29, "wrong": 8, "right": 35, "subset": {"wrong": 8}},
+                                 "v3": {"net": 47, "wrong": 1, "right": 40, "subset": {"wrong": 1}}})
+    _w(tmp_path / "report.md", table(["", "v1", "v2", "v3"], [["净分", 29, net_v2, 47], ["错误", 3, 8, 1], ["通过", 34, 35, 40]]))
+    return tmp_path
+
+
+def test_transposed_table_maps_rows_to_fields(tmp_path: Path) -> None:
+    _, ch = check(pivot_project(tmp_path))
+    found = [f for f in ch.findings if f.check == "table_value"]
+    assert len(found) == 9 and {f.status for f in found} == {VERIFIED}
+    assert any(e.locator.pointer == "/v2/wrong" for f in found for e in f.evidence)
+
+
+def test_transposed_table_wrong_number_is_not_verified(tmp_path: Path) -> None:
+    claims, ch = check(pivot_project(tmp_path, net_v2="30"))
+    by_id = {f.claim_id: f.status for f in ch.findings}
+    assert {by_id[c.id] for c in claims if c.context["row"] == "净分"} != {VERIFIED}
+    assert by_id[next(c.id for c in claims if c.context["row"] == "净分" and c.context["column"] == "v2")] != VERIFIED
+
+
+def test_deeper_field_of_the_same_name_is_not_a_fallback(tmp_path: Path) -> None:
+    _w(tmp_path / "score.json", {"v1": {"wrong": 9, "net": 4, "subset": {"wrong": 3}}, "v2": {"wrong": 2, "net": 6, "subset": {"wrong": 8}}})
+    _w(tmp_path / "report.md", table(["", "v1", "v2"], [["错误", 3, 8], ["净分", 4, 6]]))
+    claims, ch = check(tmp_path)
+    by_id = {f.claim_id: f.status for f in ch.findings}
+    assert all(by_id[c.id] != VERIFIED for c in claims if c.context["row"] == "错误")
+
+
+LOG = """ensemble@label:2 [(46, 2, 10), (37, 4, 17), (19, 6, 30)] fine prec 0.76
+ensemble@label:32 [(48, 2, 8), (41, 3, 14), (23, 4, 28)] fine prec 0.85
+ensemble@hierarchy:32 [(47, 1, 10), (40, 1, 17), (26, 5, 24)] fine prec 0.84
+ensemble@hierarchy:32 {'with': {'ok': 15, 'wrong': 1}}
+"""
+
+
+def test_saved_log_lines_are_found_by_name_and_shape(tmp_path: Path) -> None:
+    (tmp_path / "summary.txt").write_text(LOG, encoding="utf-8")
+    _w(tmp_path / "report.md", table(["候选", "细类正确"], [["ensemble label:2", 19], ["ensemble label:32", 23], ["ensemble hierarchy:32", 26]]))
+    _, ch = check(tmp_path)
+    assert {f.status for f in ch.findings if f.check == "table_value"} == {VERIFIED}
+
+
+def test_header_scope_cannot_name_a_row_alone(tmp_path: Path) -> None:
+    (tmp_path / "summary.txt").write_text("ensemble [(94, 1, 2)]\nensemble [(87, 1, 2)]\n", encoding="utf-8")
+    _w(tmp_path / "report.md", table(["配置（ensemble）", "正确"], [["normalize", 94], ["views", 87]]))
+    _, ch = check(tmp_path)
+    assert {f.status for f in ch.findings if f.check == "table_value"} == {INSUFFICIENT}
+
+
+def test_transposed_rows_must_share_a_parent(tmp_path: Path) -> None:
+    """A row that only fits under another parent (/v1/subset/ok) fits by coincidence."""
+    _w(tmp_path / "score.json", {"v1": {"net": 4, "right": 9, "reject": 7, "subset": {"ok": 6}}, "v2": {"net": 6, "right": 8, "reject": 1, "subset": {"ok": 8}}})
+    _w(tmp_path / "report.md", table(["", "v1", "v2"], [["净分", 4, 6], ["通过", 9, 8], ["拒判", 6, 8]]))
+    claims, ch = check(tmp_path)
+    by_id = {f.claim_id: f.status for f in ch.findings}
+    assert all(by_id[c.id] == VERIFIED for c in claims if c.context["row"] != "拒判")
+    assert all(by_id[c.id] != VERIFIED for c in claims if c.context["row"] == "拒判")

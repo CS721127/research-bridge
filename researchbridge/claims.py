@@ -136,23 +136,39 @@ class Extractor:
 
     # ------------------------------------------------------ generic tables
     def generic_row(self, loc: Locator, headers: list[str], cells: list[str]) -> bool:
-        """Each numeric cell becomes a claim keyed by the row's leading text cells and its column header."""
+        """Each number in a cell becomes a claim keyed by the row's leading text cells and its column header.
+
+        A cell holding several numbers (97/3/2, 18（11）) gives one claim per number, so that each can be checked;
+        the column it belongs to is `cell`, and `col` keeps a separate slot per position for column inference."""
         labels = []
         # A leading row number is part of the row's name when text follows it, or when the column says it is an id.
         if len(cells) > 1 and re.fullmatch(r"\d+", _strip_markup(cells[0])) and (
-                _first_number(cells[1]) is None or (headers and ID_HEADER.search(headers[0]))):
+                not _is_numeric_cell(cells[1]) or (headers and ID_HEADER.search(headers[0]))):
             labels.append(_strip_markup(cells[0]))
-        for cell in cells[len(labels):]:
-            if _first_number(cell) is not None:
+        for k, cell in enumerate(cells[len(labels):]):
+            # The first cell names the row unless it is plainly a number: "256 scenarios x 6" is a name, not a value.
+            if _first_number(cell) is not None or (k + len(labels) > 0 and _compound(cell)):
                 break
             labels.append(_strip_markup(cell))
         row = " ".join(l for l in labels if l).strip()
+        start = len(labels)
         if not row:
-            return False
+            if not cells or _first_number(cells[0]) is None:
+                return False
+            # Every cell is a number, so the first one is the row's key: | 20 | 0.826 | 76.69% |
+            row, start = _strip_markup(cells[0]), 1
+        scope = _row_scope(headers[0]) if headers else ""
         added = False
-        for i, cell in enumerate(cells[len(labels):], start=len(labels)):
+        for i, cell in enumerate(cells[start:], start=start):
+            if i < start or i >= len(headers):
+                continue
+            parts = _compound(cell)
+            if parts:
+                self._compound_cell(loc, headers[i], self._groups[i] if i < len(self._groups) else "", row, i, cell, parts, scope)
+                added = True
+                continue
             num = _first_number(cell)
-            if num is None or i >= len(headers):
+            if num is None:
                 continue
             header = headers[i]
             group = self._groups[i] if i < len(self._groups) else ""
@@ -162,13 +178,37 @@ class Extractor:
             if scale == "1" and "%" in shown:
                 scale = "pct"
             context = {"table": self._table, "column": header, "group": group, "row": row, "col": i, "scale": scale}
+            if scope:
+                context["scope"] = scope
             std = re.search(r"±\s*(\d+(?:\.\d+)?)", shown)
             if std:
                 context["std"] = std[1]
             self.add("table_value", loc.text or "", loc, context=context,
                      metric=f"{group} {header}".strip(), value=value, places=places, display=shown.split("[")[0].strip())
             added = True
+        # A cell with a number that became no claim must say so: nobody would otherwise know it was never checked.
+        for i, cell in enumerate(cells):
+            if i == 0 or (start <= i < len(headers) and (_first_number(cell) is not None or _compound(cell))):
+                continue
+            if CELL_NUMBER.search(_strip_markup(cell)):
+                head = headers[i] if i < len(headers) else ""
+                self.unextracted.append(Locator(loc.path, line=loc.line, pointer=f"第{i + 1}列 {head}".strip(), text=_strip_markup(cell)))
         return added
+
+    def _compound_cell(self, loc: Locator, header: str, group: str, row: str, col: int, cell: str,
+                       parts: list[tuple[Decimal, int, bool]], scope: str) -> None:
+        names = [h.strip() for h in header.split("/")]
+        names = names if len(names) == len(parts) else [header] * len(parts)
+        shown = _strip_markup(cell)
+        for k, (value, places, pct) in enumerate(parts):
+            scale = "pct" if pct else _header_scale(header)
+            # Position within the cell is its own column for inference: 97/3/2 is three different fields.
+            context = {"table": self._table, "column": header, "group": group, "row": row, "col": col + k / 10 if k else col,
+                       "scale": scale, "cell": col, "part": k, "part_name": names[k]}
+            if scope:
+                context["scope"] = scope
+            self.add("table_value", loc.text or "", loc, context=context, metric=f"{group} {header}[{k + 1}]".strip(),
+                     value=value, places=places, display=shown)
 
     def latex_tables(self, path: str, lines: list[str]) -> None:
         """tabular environments: \\multicolumn group headers, the header row before \\midrule, then data rows."""
@@ -281,8 +321,40 @@ def _strip_markup(cell: str) -> str:
     return re.sub(r"\*\*|__|`|\$", "", cell).strip()
 
 
+CELL_NUMBER = re.compile(r"(?<![A-Za-z0-9_.])(?:\d+(?:\.\d+)?|\.\d+)%?(?![A-Za-z0-9_])")
+# Where a second number can follow the first: 97/3/2, 18（11）, 42/42 = 100%, .7696，错3, 17对 / 0错. Anything else after a
+# number (16GB, 230 L1, 2026-11-01, 256情境) is a name or a date, not a list of values.
+COMPOUND_START = re.compile(r"^[-−+]?(?:\d+(?:\.\d+)?|\.\d+)%?\s*(?:/|（|\(|，|,|=|；|;|对|错|拒)")
+MAX_CELL_NUMBERS = 9  # beyond this the cell is prose
+
+
+def _compound(cell: str) -> list[tuple[Decimal, int, bool]] | None:
+    """The numbers of a cell that holds several, or a number with a note. None for anything else."""
+    text = _strip_markup(cell)
+    if _first_number(cell) is not None or not COMPOUND_START.match(text) or re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}|\d{4}/\d{1,2}/\d{1,2}", text):
+        return None
+    out = []
+    for m in CELL_NUMBER.finditer(text.replace("−", "")):
+        num = parse_number(m[0])
+        if num is None:
+            return None
+        pct = m[0].endswith("%")
+        out.append((Decimal(m[0].rstrip("%")), num[1] - 2 if pct else num[1], pct))
+    return out if 0 < len(out) <= MAX_CELL_NUMBERS else None
+
+
+def _is_numeric_cell(cell: str) -> bool:
+    return _first_number(cell) is not None or _compound(cell) is not None
+
+
+def _row_scope(header: str) -> str:
+    """"配置（ensemble）": what the first column's header says about every row."""
+    m = re.search(r"[（(]([^）)]*)[）)]", header)
+    return m[1].strip() if m else ""
+
+
 def _first_number(cell: str) -> tuple[Decimal, int] | None:
-    m = re.match(r"^\s*([-−+]?\d+(?:\.\d+)?)\s*%?\s*(?:±\s*\d+(?:\.\d+)?\s*%?)?(?:\s*\[.*\])?\s*$",
+    m = re.match(r"^\s*([-−+]?(?:\d+(?:\.\d+)?|\.\d+))\s*%?\s*(?:±\s*\d+(?:\.\d+)?\s*%?)?(?:\s*\[.*\])?\s*$",
                  _strip_markup(cell).replace(",", ""))
     if not m:
         return None

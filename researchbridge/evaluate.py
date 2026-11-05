@@ -57,7 +57,7 @@ def _norm(text: Any) -> str:
 
 def _number(x: Any) -> Decimal | None:
     """The first number in a cell, whatever markup surrounds it (**0.91**, \\textbf{0.91}, 85.3%)."""
-    m = re.search(r"[-−+]?\d+(?:\.\d+)?", str(x).replace(",", ""))
+    m = re.search(r"[-−+]?(?:\d+(?:\.\d+)?|\.\d+)", str(x).replace(",", ""))
     try:
         return Decimal(m[0].replace("−", "-")) if m else None
     except InvalidOperation:
@@ -67,6 +67,15 @@ def _number(x: Any) -> Decimal | None:
 def _same_number(a: Any, b: Any) -> bool:
     x, y = _number(a), _number(b)
     return x is not None and x == y
+
+
+def find_claims(rep: dict[str, Any], case: dict[str, Any]) -> list[dict[str, Any]]:
+    """A labelled table cell can hold several numbers, and each is its own claim. Non-table cases have one."""
+    first = find_claim(rep, case)
+    if first is None or first["kind"] != "table_value" or "part" not in first["context"]:
+        return [first] if first else []
+    return [c for c in rep["claims"] if c["locator"]["path"] == case["report"] and c["locator"]["line"] == case["line"]
+            and c["kind"] == "table_value" and c["context"].get("cell") == case["col"]]
 
 
 def find_claim(rep: dict[str, Any], case: dict[str, Any]) -> dict[str, Any] | None:
@@ -79,17 +88,19 @@ def find_claim(rep: dict[str, Any], case: dict[str, Any]) -> dict[str, Any] | No
         elif case.get("kind") == "best_epoch":
             if c["kind"] == "best_epoch":
                 return c
-        elif c["kind"] == "table_value" and c["context"].get("col") == case["col"]:
+        elif c["kind"] == "table_value" and c["context"].get("cell", c["context"].get("col")) == case["col"]:
             return c
     return None
 
 
-def _status(rep: dict[str, Any], claim: dict[str, Any] | None) -> tuple[str, list[dict[str, Any]]]:
-    if claim is None:
+def _status(rep: dict[str, Any], claims: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    """The cell's status is its worst number's: every number must be supported for the cell to be verified."""
+    if not claims:
         return NOT_EXTRACTED, []
-    found = [f for f in rep["findings"] if f["claim_id"] == claim["id"]]
-    if not found:
-        return NOT_CHECKED, []
+    ids = {c["id"] for c in claims}
+    found = [f for f in rep["findings"] if f["claim_id"] in ids]
+    if len({f["claim_id"] for f in found}) < len(ids):
+        return NOT_CHECKED, found
     return next(s for s in SEVERITY if any(f["status"] == s for f in found)), found
 
 
@@ -102,7 +113,14 @@ def _fields_ok(case: dict[str, Any], claim: dict[str, Any]) -> bool:
 
 
 def _cited(case: dict[str, Any], findings: list[dict[str, Any]]) -> bool:
-    """Does the finding point at a location the label accepts as the source?"""
+    """Does every number in the cell point at a location the label accepts as the source?"""
+    by_claim: dict[str, list[dict[str, Any]]] = {}
+    for f in findings:
+        by_claim.setdefault(f.get("claim_id", ""), []).append(f)
+    return bool(by_claim) and all(_any_cited(case, fs) for fs in by_claim.values())
+
+
+def _any_cited(case: dict[str, Any], findings: list[dict[str, Any]]) -> bool:
     for f in findings:
         for e in f["evidence"]:
             loc = e["locator"]
@@ -130,10 +148,10 @@ def score_project(project: dict[str, Any], system: System) -> list[dict[str, Any
     seconds = time.perf_counter() - start
     rows, used = [], set()
     for case in project["cases"]:
-        claim = find_claim(rep, case)
-        pred, findings = _status(rep, claim)
-        if claim:
-            used.add(claim["id"])
+        claims = find_claims(rep, case)
+        claim = claims[0] if claims else None
+        pred, findings = _status(rep, claims)
+        used.update(c["id"] for c in claims)
         row = {"id": case["id"], "truth": case["truth"], "pred": pred, "tag": case.get("tag", ""),
                "origin": project["origin"], "split": project["split"], "project": project["name"],
                "extracted": claim is not None, "fields_ok": bool(claim) and _fields_ok(case, claim),

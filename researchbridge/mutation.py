@@ -48,6 +48,7 @@ class Harness:
 
     def _infer_rest(self, table_claims: list[Claim]) -> None:
         ch = self.checker
+        ch.pivots = locate.infer_pivots(table_claims, self.index)
         ch.derived = locate.infer_derived_columns(table_claims, self.index, ch.col_maps)
         for key in ch.derived:
             ch.col_maps.pop(key, None)
@@ -89,6 +90,8 @@ def _alter_source(h: Harness, table: list[Claim], c: Claim) -> tuple[locate.Entr
     # Alter the value this cell is actually checked against, not a free-text copy that was set aside.
     m = derived["source"] if derived else h.checker.col_maps.get(key)
     e = locate.mapped_entry(h.index, m, locate.claim_tokens(c)) if m else None
+    if c.id in h.checker.pivots and key not in h.checker.col_maps:
+        e = h.checker.pivots[c.id]["entry"]
     if e is None or e.value == 0:
         return None
     old = e.value

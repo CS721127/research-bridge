@@ -52,6 +52,7 @@ class Checker:
         self._subject = ""  # what the current project-level check is about (part of the finding's stable key)
         self.index: locate.Index | None = None
         self.col_maps: dict[tuple[str, int], dict[str, Any]] = {}
+        self.pivots: dict[str, dict[str, Any]] = {}
         self.derived: dict[tuple[str, int], dict[str, Any]] = {}
         self.aggregates: dict[tuple[str, int], dict[str, Any]] = {}
         self.plan = self._find_plan()
@@ -205,6 +206,9 @@ class Checker:
                                      lambda: locate.infer_derived_columns(tables, self.index, self.col_maps),
                                      record=lambda ds: {f"{t}:{c}": {k: v for k, v in d.items() if k != "source"}
                                                         for (t, c), d in ds.items()}) or {}
+            self.pivots = self.tool("infer_pivots", {"claims": len(tables)},
+                                    lambda: locate.infer_pivots(tables, self.index),
+                                    record=lambda ps: {cid: {k: v for k, v in x.items() if k != "entry"} for cid, x in ps.items()}) or {}
             for key in self.derived:  # recomputing from stored results beats a position in free text
                 self.col_maps.pop(key, None)
             self.aggregates = self.tool("infer_aggregate_columns", {"claims": len(tables)},
@@ -308,6 +312,15 @@ class Checker:
         a = self.aggregates.get((ctx["table"], ctx["col"]))
         if a:  # the report says this is an aggregate, so a single run that equals it is not its source
             return self.check_aggregate_cell(c, a, label, claim_ev)
+        # A column that already maps stays with its record: a second route to a copy would hide a change to the first.
+        pivot = self.pivots.get(c.id) if (ctx["table"], ctx["col"]) not in self.col_maps else None
+        if pivot:
+            e = pivot["entry"]
+            return self.add(c, "table_value", VERIFIED,
+                            [f"报告写 {label}", f"转置表：列名是 {pivot['path']} 中的键，这一行对应字段 {pivot['template']}（全部列一致）",
+                             f"{e.path}#{e.pointer} = {e.value:.6g}"],
+                            "报告数值与结果文件一致；行与字段的对应由同一行所有列的数值一致推断，没有核对行的文字含义。",
+                            evidence=[claim_ev, self._entry_ev(e)])
         m = self.col_maps.get((ctx["table"], ctx["col"]))
         if m:
             target, places = locate.scaled_target(c.value, c.places, m["scale"])
@@ -320,7 +333,7 @@ class Checker:
                 mapping += f"（{', '.join(m['also'][:2])} 也有相同数值）"
             if m.get("condition"):
                 mapping += "；条件由多行数值推断：" + "，".join(f"{k}={v}" for k, v in sorted(m["condition"].items()))
-            _, best = locate.best_by_label(ctoks, locate.entries_for(self.index, m["path"], m["template"], ctoks))
+            _, best = locate.best_by_label(ctoks, locate.names_row(c, locate.entries_for(self.index, m["path"], m["template"], ctoks)))
             best = locate.apply_condition(best, m.get("condition") or {})
             if not best:
                 return self.add(c, "table_value", INSUFFICIENT, [f"报告写 {label}", mapping, f"{m['path']} 中没有与该行标签匹配的条目"],
@@ -336,9 +349,9 @@ class Checker:
             facts = [f"报告写 {label}", mapping, f"{e.path}#{e.pointer} = {e.value:.6g}（按报告精度 {'一致' if ok else '不一致'}）"]
             ev = [claim_ev, self._entry_ev(e)]
             if ok:
-                mismatch = locate.meaning_mismatch(c.context["column"], f"{PurePosixPath(e.path).stem} {m['template']}")
+                mismatch = locate.meaning_mismatch(ctx.get("part_name") or ctx["column"], f"{PurePosixPath(e.path).stem} {m['template']}")
                 if mismatch:
-                    if mismatch[0] == "超参数":
+                    if mismatch[0] in ("超参数", "计数"):
                         return self.add(c, "table_value", INSUFFICIENT, facts + [mismatch[1]],
                                         "数值和行标签都相符，但找到的是另一种量，不能作为这一列的证据。", "补充这一列的结果记录", ev)
                     return self.add(c, "table_value", CONFLICTING, facts + [mismatch[1]],
@@ -371,6 +384,9 @@ class Checker:
                                     "报告与这份文档一致，只能说明两份文档相符，不能说明数值来自实际运行。", evidence=ev)
                 return self.add(c, "table_value", VERIFIED, facts,
                                 "报告数值与结果文件一致；列的对应关系由多行数值一致推断，没有核对列的文字含义。", evidence=ev)
+            if not m.get("can_contradict", True):
+                return self.add(c, "table_value", INSUFFICIENT, facts,
+                                "这一列的对应关系只靠少数几个小整数推断，不足以判断是报告错了还是对应错了。", "确认该数值的来源", ev)
             return self.add(c, "table_value", CONFLICTING, facts,
                             "同一列其他行与该结果字段一致，这一行不一致。", "核对该行数值或结果文件", ev)
         d = self.derived.get((ctx["table"], ctx["col"]))
