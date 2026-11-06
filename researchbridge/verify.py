@@ -392,6 +392,10 @@ class Checker:
             if not m.get("can_contradict", True):
                 return self.add(c, "table_value", INSUFFICIENT, facts,
                                 "这一列的对应关系只靠少数几个小整数推断，不足以判断是报告错了还是对应错了。", "确认该数值的来源", ev)
+            rival = locate.equally_named_holder(c, locate.apply_condition(locate.names_row(c, locate.entries_for(self.index, m["path"], m["template"], ctoks)), m.get("condition") or {}), e, target, places)
+            if rival:
+                return self.add(c, "table_value", INSUFFICIENT, facts + [f"{rival.path}#{rival.pointer} = {rival.value:.6g} 同样匹配这一行，且与报告一致"],
+                                "有另一条同样匹配这一行的记录与报告相符，不能断定报告错了，也不能确定它指哪一条。", "用 decide 说明对应关系", ev + [self._entry_ev(rival)], needs_review=True)
             return self.add(c, "table_value", CONFLICTING, facts,
                             "同一列其他行与该结果字段一致，这一行不一致。", "核对该行数值或结果文件", ev)
         d = self.derived.get((ctx["table"], ctx["col"]))

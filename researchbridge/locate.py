@@ -124,7 +124,7 @@ def _label_tokens(parts: list[str]) -> frozenset[str]:
 def _walk(x: Any, keys: list[str], labels: list[str],
           parent: dict | None = None) -> Iterator[tuple[list[str], list[str], float, dict | None]]:
     if isinstance(x, dict):
-        extra = [v for k, v in x.items() if isinstance(v, str) and (str(k).lower() in LABEL_KEYS or len(v) <= MAX_LABEL_CHARS)]
+        extra = [v for k, v in x.items() if isinstance(v, str) and not _is_numeric_text(v) and (str(k).lower() in LABEL_KEYS or len(v) <= MAX_LABEL_CHARS)]
         for k, v in x.items():
             yield from _walk(v, keys + [str(k)], labels + extra, x)
     elif isinstance(x, list):
@@ -307,7 +307,7 @@ def build_index(files: dict[str, Parsed]) -> Index:
             for i, row in enumerate(p.data, start=2):  # line 1 is the header
                 if not isinstance(row, dict):
                     continue
-                labels = [v for v in row.values() if isinstance(v, str) and not _is_number(v) and len(v) <= MAX_LABEL_CHARS] + _path_labels(rel)
+                labels = [v for v in row.values() if isinstance(v, str) and not _is_numeric_text(v) and len(v) <= MAX_LABEL_CHARS] + _path_labels(rel)
                 for col, v in row.items():
                     if isinstance(v, str) and _is_number(v):
                         idx.add(Entry(rel, f"line {i}/{col}", float(v), str(col), _label_tokens(labels), (), row))
@@ -319,6 +319,11 @@ def _is_number(s: str) -> bool:
         return math.isfinite(float(s))
     except (TypeError, ValueError):
         return False
+
+
+def _is_numeric_text(s: str) -> bool:
+    """"13.30%" beside a name is a value, not part of the name: its digits must not decide which record a row means."""
+    return _is_number(s.strip().rstrip("%").replace(",", ""))
 
 
 def label_score(claim_tokens: set[str], entry: Entry) -> float:
@@ -820,7 +825,21 @@ def _pivot_fits(c: Any, e: Entry | None) -> bool:
     return any(_rounds_to(e.value, *scaled_target(c.value, c.places, sc)) for sc in scale_options(c.context.get("scale", "1")))
 
 
-SPREAD_FIELDS = ("std", "stdev", "sd", "stderr")
+SPREAD_FIELDS = ("std", "stdev", "sd", "stderr", "sample_sd", "sample_std")
+
+
+def equally_named_holder(c: Any, entries: list[Entry], chosen: Entry, target: Decimal, places: int) -> Entry | None:
+    """A sibling that names this row just as fully and holds the reported number: each record has a qualifier the other
+    lacks ("Semantics preserved = Yes" and "= No"), so the report may simply mean that one. A record that only adds words
+    to the chosen one ("uniform" and "uniform_delta") is something else: copying its number is still an error."""
+    ctoks = claim_tokens(c)
+
+    def qualifiers(e: Entry) -> set[str]:
+        return {u for u in e.labels if not any(_token_matches(t, u) for t in ctoks)}
+
+    named, own = _matched(ctoks, chosen), qualifiers(chosen)
+    return next((e for e in entries if e is not chosen and _matched(ctoks, e) == named and not own <= qualifiers(e)
+                 and _rounds_to(e.value, target, places)), None)
 
 
 def has_stored_spread(e: Entry) -> bool:

@@ -942,6 +942,53 @@ def test_printed_table_in_a_latex_project_is_still_not_evidence_when_it_is_a_doc
     assert VERIFIED not in {f.status for f in ch.findings if f.check == "table_value"}
 
 
+def tally_project(root: Path, notes: list[str]) -> None:
+    (root / "review.csv").write_text(
+        "outcome,count,note\n"
+        f"Semantics preserved = Yes,26,{notes[0]}\nSemantics preserved = No,4,{notes[1]}\n"
+        f"Label preserved = Yes,29,{notes[2]}\nLabel preserved = No,1,{notes[3]}\n"
+        "Both preserved,26,\nTotal reviewed,30,\n", encoding="utf-8")
+    _w(root / "report.md", table(["检查", "通过"], [["Semantics preserved", 26], ["Label preserved", 29], ["Both preserved", 26], ["Total reviewed", 30]]))
+
+
+def test_a_percentage_beside_a_name_does_not_choose_the_record(tmp_path: Path) -> None:
+    """The digits of 13.30% once made "= No" the unique best match, and the correct report a conflict."""
+    tally_project(tmp_path, ["86.70%", "13.30%", "96.70%", "3.30%"])
+    _, ch = check(tmp_path)
+    assert status_of(ch, "Semantics preserved", "通过") == INSUFFICIENT and status_of(ch, "Label preserved", "通过") == INSUFFICIENT
+    assert status_of(ch, "Total reviewed", "通过") == VERIFIED
+
+
+def test_a_record_holding_the_reported_number_stops_a_conflict(tmp_path: Path) -> None:
+    """Words in a note can still separate two records. If the other one holds the number, nobody can call the report wrong."""
+    tally_project(tmp_path, ["checked every pair", "", "read each label", ""])
+    _, ch = check(tmp_path)
+    assert status_of(ch, "Semantics preserved", "通过") == INSUFFICIENT and status_of(ch, "Label preserved", "通过") == INSUFFICIENT
+    assert any(f.needs_review and "同样匹配这一行" in " ".join(f.facts) for f in ch.findings)
+
+
+def test_a_number_copied_from_a_more_specific_record_is_still_a_conflict(tmp_path: Path) -> None:
+    (tmp_path / "out.txt").write_text(
+        "name mean std\nuniform 0.91 0.01\nuniform_delta 0.75 0.02\nbeta 0.82 0.03\ngamma 0.73 0.04\n", encoding="utf-8")
+    _w(tmp_path / "report.md", table(["方法", "分数"], [["uniform", "0.75"], ["beta", "0.82"], ["gamma", "0.73"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "uniform", "分数") == CONFLICTING
+
+
+def test_a_wrong_number_with_no_record_holding_it_is_still_a_conflict(tmp_path: Path) -> None:
+    (tmp_path / "out.txt").write_text("name mean std\nalpha 0.91 0.01\nbeta 0.82 0.02\ngamma 0.73 0.03\n", encoding="utf-8")
+    _w(tmp_path / "report.md", table(["方法", "分数"], [["alpha", "0.91"], ["beta", "0.82"], ["gamma", "0.75"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "gamma", "分数") == CONFLICTING
+
+
+def test_sample_sd_is_a_stored_spread(tmp_path: Path) -> None:
+    _w(tmp_path / "s.json", {"runs": {"alpha": {"f1": {"mean": 0.91, "sample_sd": 0.01}}, "beta": {"f1": {"mean": 0.82, "sample_sd": 0.02}}, "gamma": {"f1": {"mean": 0.73, "sample_sd": 0.03}}}})
+    _w(tmp_path / "report.md", table(["方法", "F1"], [["alpha", "0.91 ± 0.01"], ["beta", "0.82 ± 0.02"], ["gamma", "0.73 ± 0.09"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "alpha", "F1") == VERIFIED and status_of(ch, "gamma", "F1") == CONFLICTING
+
+
 def test_header_scope_cannot_name_a_row_alone(tmp_path: Path) -> None:
     (tmp_path / "summary.txt").write_text("ensemble [(94, 1, 2)]\nensemble [(87, 1, 2)]\n", encoding="utf-8")
     _w(tmp_path / "report.md", table(["配置（ensemble）", "正确"], [["normalize", 94], ["views", 87]]))
