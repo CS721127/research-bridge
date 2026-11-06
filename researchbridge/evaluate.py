@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__
+from . import __version__, agent
 from . import report as rpt
 from .claims import extract
 from .ingest import ingest
@@ -49,6 +49,30 @@ def predict_rules(project: Path, reports: list[str], overlays: list[dict[str, An
     claims, unextracted = extract(files, reports)
     checker = run_checks(files, runs, claims, {}, project)
     return rpt.build(project, files, runs, claims, unextracted, checker.findings, checker.tools, {}, reports)
+
+
+def predict_replay(stored: Path) -> System:
+    """The rules plus a model's stored proposals: <stored>/<project folder>.json holds a report or a list of proposals.
+
+    Nothing here calls a model. Scoring and re-scoring an investigation is free and gives the same result every time."""
+
+    def system(project: Path, reports: list[str], overlays: list[dict[str, Any]]) -> dict[str, Any]:
+        path = stored / f"{project.name}.json"
+        files = ingest(project)
+        for o in overlays:
+            files[o["path"]].lines[o["line"] - 1] = o["new"]
+        runs = discover_runs(files)
+        claims, unextracted = extract(files, reports)
+        checker = run_checks(files, runs, claims, {}, project)
+        results = None
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            results = agent.apply_proposals(checker, claims, data.get("agent", data).get("proposals", []))
+        rep = rpt.build(project, files, runs, claims, unextracted, checker.findings, checker.tools, {}, reports)
+        if results is not None:
+            rep["agent"] = {"mode": "replay", "results": results}
+        return rep
+    return system
 
 
 def _norm(text: Any) -> str:
@@ -293,16 +317,18 @@ def main() -> int:
     ap.add_argument("--labels", type=Path, default=Path(__file__).resolve().parents[1] / "var/researchbridge/labels")
     ap.add_argument("--no-synthetic", action="store_true")
     ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[1] / "var/researchbridge/eval")
+    ap.add_argument("--proposals", type=Path, help="目录，内含 <项目文件夹名>.json：加上模型保存的提议后打分，不调用模型")
     args = ap.parse_args()
+    name = "agent" if args.proposals else "rules"
     with tempfile.TemporaryDirectory() as tmp:
         projects = [] if args.no_synthetic else synthetic.build(Path(tmp))
         if args.labels.is_dir():
             projects += load_labels(args.labels)
-        result = evaluate(projects, predict_rules)
+        result = evaluate(projects, predict_replay(args.proposals) if args.proposals else predict_rules, name)
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "rules.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (args.out / f"{name}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     md = render(result)
-    (args.out / "rules.md").write_text(md, encoding="utf-8")
+    (args.out / f"{name}.md").write_text(md, encoding="utf-8")
     print(md)
     return 0
 

@@ -2,6 +2,7 @@
 
   python -m researchbridge scan   PROJECT
   python -m researchbridge check  PROJECT [--report FILE ...] [--claims claims.json]
+                                          [--agent [--allow-llm-upload] | --agent-replay report.json]
   python -m researchbridge review PROJECT
   python -m researchbridge decide PROJECT (--claim CID --run RUN | --ack FID) --note TEXT
   python -m researchbridge verify-report PROJECT
@@ -21,8 +22,9 @@ import sys
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
+from . import agent, llm
 from . import report as rpt
 from .claims import extract
 from .ingest import ingest
@@ -66,7 +68,8 @@ def default_reports(files: dict, runs: dict | None = None) -> list[str]:
     return sorted(rel for rel, p in files.items() if is_report(rel, p))
 
 
-def analyse(project: Path, reports: list[str] | None, claims_file: Path | None, decisions: dict[str, Any]):
+def analyse(project: Path, reports: list[str] | None, claims_file: Path | None, decisions: dict[str, Any],
+            investigation: Callable[[dict[str, Any], list[Any], Any], dict[str, Any]] | None = None):
     files = ingest(project)
     runs = discover_runs(files)
     reports = reports or default_reports(files, runs)
@@ -75,8 +78,37 @@ def analyse(project: Path, reports: list[str] | None, claims_file: Path | None, 
         raise SystemExit(f"找不到报告文件：{missing}")
     claims, unextracted = extract(files, reports, claims_file)
     checker = run_checks(files, runs, claims, decisions, project.resolve())
+    account = investigation(files, claims, checker) if investigation else None
     rep = rpt.build(project, files, runs, claims, unextracted, checker.findings, checker.tools, decisions, reports)
+    if account:
+        rep["agent"] = account
     return files, claims, rep
+
+
+def _investigation(args: argparse.Namespace) -> Callable[[dict[str, Any], list[Any], Any], dict[str, Any]] | None:
+    """Model calls happen only here, and only with an explicit flag. A replay reads stored proposals and calls nothing."""
+    if args.agent_replay:
+        stored = json.loads(args.agent_replay.read_text(encoding="utf-8"))
+        proposals = stored.get("agent", stored).get("proposals", [])
+
+        def replay(files: dict[str, Any], claims: list[Any], checker: Any) -> dict[str, Any]:
+            return {"mode": "replay", "proposals": proposals, "results": agent.apply_proposals(checker, claims, proposals)}
+        return replay
+    if not args.agent:
+        return None
+
+    def live(files: dict[str, Any], claims: list[Any], checker: Any) -> dict[str, Any]:
+        if not args.allow_llm_upload:
+            raise SystemExit(agent.describe_scope(files, claims, checker))
+        try:
+            model = llm.open_model(Path(os.environ.get("RESEARCHBRIDGE_HOME", REPO / "var" / "researchbridge")) / "llm_ledger.jsonl")
+        except llm.ModelError as e:
+            raise SystemExit(str(e)) from None
+        account = agent.investigate(files, claims, checker, model)
+        account["mode"] = "live"
+        account["results"] = agent.apply_proposals(checker, claims, account["proposals"])
+        return account
+    return live
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -101,7 +133,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
 def cmd_check(args: argparse.Namespace) -> int:
     state = state_dir(args.project)
     decisions = load_decisions(state)
-    _, _, rep = analyse(args.project, args.report, args.claims, decisions)
+    _, _, rep = analyse(args.project, args.report, args.claims, decisions, _investigation(args))
     out = Path(args.out) if args.out else state
     j, m = rpt.write(rep, out)
     state.mkdir(parents=True, exist_ok=True)
@@ -188,6 +220,9 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--report", nargs="*", help="要核验的报告（相对项目根目录）；默认根目录下的 .md")
             p.add_argument("--claims", type=Path, help="补充主张的 JSON 文件")
             p.add_argument("--out", help="报告输出目录（默认状态目录）")
+            p.add_argument("--agent", action="store_true", help="让模型调查规则判证据不足的表（默认不调用任何模型）")
+            p.add_argument("--allow-llm-upload", action="store_true", help="确认可以把表格和项目文件内容发送给外部模型")
+            p.add_argument("--agent-replay", type=Path, help="用已保存的 report.json 或提议重新计算，不调用模型")
         if name == "decide":
             p.add_argument("--claim")
             p.add_argument("--run")

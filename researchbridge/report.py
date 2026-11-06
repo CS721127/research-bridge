@@ -103,6 +103,18 @@ def render_md(rep: dict[str, Any]) -> str:
         out += ["## 未抽取为主张的陈述（尚未检查）", ""]
         out += [f"- {_loc(l)}：{(l.get('text') or '')[:120]}" for l in rep["unextracted"]] + [""]
 
+    if rep.get("agent"):
+        a = rep["agent"]
+        accepted = sum(1 for r in a.get("results", []) if r.get("accepted"))
+        out += ["## 模型调查", "", "模型只提出对应关系，所有状态由代码比较数值后决定。提议保存在 JSON 中，可用 `--agent-replay` 不调用模型重新计算。", ""]
+        if a.get("mode") == "live":
+            out += [f"- 模型 {a.get('model')}：{a.get('requests', 0)} 次请求，输入 {a.get('input_tokens', 0)} 词元，输出 {a.get('output_tokens', 0)} 词元，"
+                    f"发送约 {a.get('chars_sent', 0)} 字符，读取 {len(a.get('files_read', {}))} 个文件，耗时 {a.get('seconds', 0)} 秒，结束原因 {a.get('stop')}。"]
+        else:
+            out += ["- 这次由保存的提议重新计算，没有调用模型。"]
+        out += [f"- 提议 {len(a.get('results', []))} 个，接受 {accepted} 个。", ""]
+        out += [f"- {r.get('table')}：{'接受' if r.get('accepted') else '拒绝'}，{r.get('reason')}" for r in a.get("results", [])] + [""]
+
     out += ["## 运行清单", "", "| 运行 | 类型 | 训练比例 | 轮次 | 指标 | 备注 |", "|---|---|---|---|---|---|"]
     for r in rep["runs"]:
         a = r["attrs"]
