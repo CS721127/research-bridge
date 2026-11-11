@@ -290,7 +290,44 @@ def test_a_printed_row_is_named_by_its_own_line(tmp_path: Path) -> None:
     files, claims, checker = setup(tmp_path)
     mapping = {"source": "a.txt", "pointer": "{row}/mean", "row_keys": {"alpha": "line 2", "beta": "line 3", "gamma": "line 5"}}
     verdict = agent.assess(mapping, agent._unit(files, table_id(claims), claims), files, checker.index)
-    assert verdict.needs_person == ["gamma"]  # line 5 of a.txt is zeta, whatever number it holds
+    # Line 5 of a.txt is zeta, whatever number it holds, and line 4 is gamma's own: a wrong key, not one to show a person.
+    assert verdict.needs_person == [] and verdict.missing == 1
+    assert "gamma" not in {x["claim"].context["row"] for x in verdict.cells}
+
+
+def test_a_key_that_lands_on_another_row_is_not_offered_to_a_person(tmp_path: Path) -> None:
+    """Off by one line, every row reads its neighbour. That is a wrong key, not an alias worth anyone's time."""
+    (tmp_path / "a.txt").write_text("name mean std\nalpha 0.91 0.01\nbeta 0.82 0.02\ngamma 0.73 0.03\nzeta 0.64 0.04\n", encoding="utf-8")
+    _w(tmp_path / "report.md", "## Scores\n\n| Run | Score |\n|---|---|\n| alpha | 0.91 |\n| beta | 0.82 |\n| gamma | 0.73 |\n")
+    files, claims, checker = setup(tmp_path)
+    mapping = {"source": "a.txt", "pointer": "{row}/mean", "row_keys": {"alpha": "line 3", "beta": "line 4", "gamma": "line 2"}}
+    verdict = agent.assess(mapping, agent._unit(files, table_id(claims), claims), files, checker.index)
+    assert not verdict.accepted and verdict.needs_person == [] and verdict.missing == 3
+
+
+def test_a_shared_word_does_not_excuse_skipping_the_rows_own_line(tmp_path: Path) -> None:
+    """`cpc_embeddings` read from the `mles2_embeddings` line: the shared word is no alias when the file prints cpc's own line."""
+    (tmp_path / "a.txt").write_text("name mean std\ncpc_embeddings 0.91 0.01\nmles2_embeddings 0.82 0.02\nnsp_embeddings 0.73 0.03\n", encoding="utf-8")
+    _w(tmp_path / "report.md", "## Scores\n\n| Run | Score |\n|---|---|\n| cpc_embeddings | 0.82 |\n| nsp_embeddings | 0.73 |\n")
+    files, claims, checker = setup(tmp_path)
+    mapping = {"source": "a.txt", "pointer": "{row}/mean", "row_keys": {"cpc_embeddings": "line 3", "nsp_embeddings": "line 4"}}
+    verdict = agent.assess(mapping, agent._unit(files, table_id(claims), claims), files, checker.index)
+    assert "cpc_embeddings" not in verdict.needs_person and verdict.missing == 1
+
+
+def test_a_proposal_that_misreads_a_row_needs_more_agreement(tmp_path: Path) -> None:
+    """Three right numbers would be enough alone; next to a key that reads another row's line they are not."""
+    lines = "".join(f"run_{n} 0.{n}1 0.01\n" for n in range(1, 6))
+    (tmp_path / "a.txt").write_text("name mean std\n" + lines, encoding="utf-8")
+    rows = "".join(f"| run_{n} | 0.{n}1 |\n" for n in range(1, 5))
+    _w(tmp_path / "report.md", "## Scores\n\n| Run | Score |\n|---|---|\n" + rows)
+    files, claims, checker = setup(tmp_path)
+    unit = agent._unit(files, table_id(claims), claims)
+    right = {"source": "a.txt", "pointer": "{row}/mean", "row_keys": {f"run_{n}": f"line {n + 1}" for n in range(1, 4)}}
+    assert agent.assess(right, unit, files, checker.index).accepted
+    shifted = {**right, "row_keys": {**right["row_keys"], "run_4": "line 6"}}  # run_5's line; run_4 has its own
+    verdict = agent.assess(shifted, unit, files, checker.index)
+    assert not verdict.accepted and verdict.missing == 1
 
 
 def test_one_row_may_be_mapped_when_enough_numbers_agree(tmp_path: Path) -> None:
@@ -322,6 +359,13 @@ def test_the_request_budget_ends_the_run(tmp_path: Path) -> None:
     files, claims, checker = setup(project(tmp_path))
     account = agent.investigate(files, claims, checker, Scripted([[("list_files", {})]] * 50), agent.Limits(requests=2))
     assert account["requests"] == 2 and account["stop"] == "budget"
+
+
+def test_time_is_a_safety_stop_named_apart_from_the_request_budget(tmp_path: Path) -> None:
+    assert agent.Limits().seconds >= agent.Limits().requests * 120  # 40 requests at two minutes each still fit
+    files, claims, checker = setup(project(tmp_path))
+    account = agent.investigate(files, claims, checker, Scripted([[("list_files", {})]] * 50), agent.Limits(seconds=-1))
+    assert account["requests"] == 0 and account["stop"] == "time_limit"
 
 
 def test_a_proposal_budget_limits_fitting(tmp_path: Path) -> None:

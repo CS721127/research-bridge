@@ -89,7 +89,8 @@ class Limits:
     requests: int = 40
     tables: int = 12
     tool_chars: int = 4000
-    seconds: float = 1800.0
+    # The request count is the budget. Time is only a safety stop: a slow endpoint should cost tables, not end the run.
+    seconds: float = 7200.0
 
 
 @dataclass
@@ -231,6 +232,15 @@ def _record_name(files: dict[str, Parsed], e: locate.Entry) -> str:
     return ""
 
 
+def _named_elsewhere(files: dict[str, Parsed], index: locate.Index, e: locate.Entry, row: str, rows_here: list[str]) -> bool:
+    """The same printed table has a line named for this row, and the key picked a different line."""
+    if not _record_name(files, e):
+        return False
+    block, column = e.keys[:-2], e.keys[-1]
+    return any(o is not e and o.line != e.line and o.keys[:-2] == block and o.keys[-1] == column
+               and _name_fit(row, _record_name(files, o), rows_here) == "strong" for o in index.by_path.get(e.path, []))
+
+
 def _said(c: Claim, heading: str) -> str:
     said = c.context.get("part_name") or c.context["column"]
     if c.context.get("section"):
@@ -271,6 +281,7 @@ def assess(p: dict[str, Any], unit: Unit, files: dict[str, Parsed], index: locat
     needs_person: set[str] = set()
     rows_here = sorted({c.context["row"] for c in unit.claims})
     weak: set[str] = set()
+    wrong_keys: set[str] = set()  # a proposal that misreads some rows has to show more for the rest
     for c in unit.claims:
         row, column, part = c.context["row"], c.context["column"], c.context.get("part", 0)
         if not _covers(p, c):
@@ -285,7 +296,15 @@ def assess(p: dict[str, Any], unit: Unit, files: dict[str, Parsed], index: locat
             out.missing += 1
             continue
         e = found[0]
-        fit = "strong" if _quote_links(files, row, key, aliases.get(row, {})) else _name_fit(row, f"{key} {_record_name(files, e)}", rows_here)
+        name = f"{key} {_record_name(files, e)}"
+        fit = "strong" if _quote_links(files, row, key, aliases.get(row, {})) else _name_fit(row, name, rows_here)
+        # The record is another row of this table, or the file prints a line of its own for this row:
+        # a wrong key, not an alias a person could confirm.
+        if fit != "strong" and (any(_name_fit(other, name, rows_here) == "strong" for other in rows_here if other != row)
+                                or _named_elsewhere(files, index, e, row, rows_here)):
+            out.missing += 1
+            wrong_keys.add(row)
+            continue
         if not fit:
             needs_person.add(row)
             continue
@@ -314,7 +333,7 @@ def assess(p: dict[str, Any], unit: Unit, files: dict[str, Parsed], index: locat
     distinct = len({Decimal(str(x["entry"].value)) for x in fitting})
     rows_fitting = {x["claim"].context["row"] for x in fitting}
     checked = out.matches + out.mismatches
-    needed = MIN_DISTINCT_WITH_WEAK_NAMES if weak else MIN_DISTINCT_MATCHES
+    needed = MIN_DISTINCT_WITH_WEAK_NAMES if weak or wrong_keys else MIN_DISTINCT_MATCHES
     if distinct < needed:
         out.reason = f"只有 {distinct} 个不同的数值相符，不足以确认对应关系"
     elif len(rows_fitting) * 2 < len(rows_here):
@@ -479,8 +498,11 @@ def investigate(files: dict[str, Parsed], claims: list[Claim], checker: Any, mod
         if log["tables_tried"] >= limits.tables:
             log["stop"] = "table_limit"
             break
-        if log["requests"] >= limits.requests or time.monotonic() - started > limits.seconds:
+        if log["requests"] >= limits.requests:
             log["stop"] = "budget"
+            break
+        if time.monotonic() - started > limits.seconds:
+            log["stop"] = "time_limit"
             break
         unit = queue.pop(0)
         log["tables_tried"] += 1
