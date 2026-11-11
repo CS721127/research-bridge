@@ -348,12 +348,17 @@ class Tools:
         self.files, self.index, self.limits = files, index, limits
         self.retriever: Retriever | None = None
         self.read: Counter = Counter()
+        self.asked: set[str] = set()
 
     def _clip(self, value: Any) -> str:
         text = json.dumps(value, ensure_ascii=False, default=str)
         return text if len(text) <= self.limits.tool_chars else text[:self.limits.tool_chars] + "…（已截断）"
 
     def run(self, name: str, args: dict[str, Any]) -> str:
+        call = json.dumps([name, args], sort_keys=True, default=str)
+        if call in self.asked:
+            return json.dumps({"note": "You already made this exact call for this table. Use what you have: call propose_mapping, or finish."})
+        self.asked.add(call)
         try:
             return self._clip(getattr(self, f"_{name}")(**args))
         except (AttributeError, TypeError, ValueError, KeyError, IndexError) as e:
@@ -421,37 +426,59 @@ def investigate(files: dict[str, Parsed], claims: list[Claim], checker: Any, mod
     log: dict[str, Any] = {"model": getattr(model, "model", "unknown"), "tables_open": len(units), "tables_tried": 0, "requests": 0, "input_tokens": 0,
                            "output_tokens": 0, "chars_sent": 0, "seconds": 0.0, "stop": "done", "tables": [], "proposals": []}
     started = time.monotonic()
-    for unit in units[:limits.tables]:
+    queue = _take_turns(units)
+    while queue:
+        if log["tables_tried"] >= limits.tables:
+            log["stop"] = "table_limit"
+            break
         if log["requests"] >= limits.requests or time.monotonic() - started > limits.seconds:
             log["stop"] = "budget"
             break
+        unit = queue.pop(0)
         log["tables_tried"] += 1
+        tools.asked.clear()
         stop = _investigate_table(unit, files, tools, model, limits, log)
         if stop in ("model_error", "budget"):
             log["stop"] = stop
             break
-    else:
-        if len(units) > limits.tables:
-            log["stop"] = "table_limit"
+        # A table with no record suggests its neighbours have none either: spend the budget on other reports first.
+        if not log["tables"][-1]["proposals"]:
+            queue = [u for u in queue if u.report != unit.report] + [u for u in queue if u.report == unit.report]
     log["seconds"] = round(time.monotonic() - started, 1)
     log["files_read"] = dict(tools.read) if tools else {}
     return log
+
+
+def _take_turns(units: list[Unit]) -> list[Unit]:
+    """One table from each report in turn, so that one long report cannot use the whole budget."""
+    by_report: dict[str, list[Unit]] = {}
+    for u in units:
+        by_report.setdefault(u.report, []).append(u)
+    out: list[Unit] = []
+    while by_report:
+        for report in sorted(by_report):
+            out.append(by_report[report].pop(0))
+            if not by_report[report]:
+                del by_report[report]
+    return out
 
 
 def _investigate_table(unit: Unit, files: dict[str, Parsed], tools: Tools, model: Any, limits: Limits, log: dict[str, Any]) -> str:
     messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": _brief(unit)}]
     entry: dict[str, Any] = {"table": unit.table, "turns": 0, "stop": "turn_limit", "proposals": []}
     log["tables"].append(entry)
-    for _ in range(limits.turns_per_table):
+    for turn in range(limits.turns_per_table):
         if log["requests"] >= limits.requests:
             entry["stop"] = "budget"
             return "budget"
-        log["chars_sent"] += sum(len(str(m.get("content", ""))) for m in messages)
+        if turn == limits.turns_per_table - 2:
+            messages.append({"role": "user", "content": "Two turns left for this table. Call propose_mapping if you found the record, otherwise call finish."})
         try:
             reply = model.complete(messages, tool_specs())
         except ModelError as e:
             entry["stop"], log["error"] = "model_error", str(e)
             return "model_error"
+        log["chars_sent"] += sum(len(str(m.get("content", ""))) for m in messages)  # counted only once it really went out
         log["requests"] += 1
         entry["turns"] += 1
         log["input_tokens"] += reply["usage"]["input_tokens"]

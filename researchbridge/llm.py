@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -37,9 +38,18 @@ class RateLimited(ModelError):
 Transport = Callable[[str, dict[str, str], bytes, float], dict[str, Any]]
 
 
+def _tls_context() -> ssl.SSLContext:
+    """Certificates are always verified. Some Python builds have no root store of their own, so use certifi when present."""
+    try:
+        import certifi
+    except ImportError:
+        return ssl.create_default_context()
+    return ssl.create_default_context(cafile=certifi.where())
+
+
 def _urlopen(url: str, headers: dict[str, str], body: bytes, timeout: float) -> dict[str, Any]:
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with urllib.request.urlopen(request, timeout=timeout, context=_tls_context()) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -128,9 +138,12 @@ class ChatModel:
                 if e.code < 500 or attempt == 2:
                     raise ModelError(f"模型接口返回 HTTP {e.code}") from None
             except (urllib.error.URLError, socket.timeout, TimeoutError) as e:
-                self._note("error", started, error=type(e).__name__)
+                reason = type(getattr(e, "reason", e)).__name__  # the class only: a message could quote the request
+                self._note("error", started, error=reason)
+                if isinstance(getattr(e, "reason", None), ssl.SSLError):  # a retry cannot fix a certificate
+                    raise ModelError(f"模型请求失败：{reason}") from None
                 if attempt == 2:
-                    raise ModelError(f"模型请求失败：{type(e).__name__}") from None
+                    raise ModelError(f"模型请求失败：{reason}") from None
             else:
                 return self._parse(data, started)
             self.sleep(RETRY_BACKOFF_S)

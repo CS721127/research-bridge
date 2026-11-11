@@ -319,6 +319,61 @@ def test_a_proposal_budget_limits_fitting(tmp_path: Path) -> None:
     assert len(account["proposals"]) == 2
 
 
+def several_reports(root: Path) -> list[str]:
+    _w(root / "out" / "summary.json", {"per_seed": {"42": GRID, "43": OTHER}})
+    names = ["a.md", "b.md"]
+    for name in names:
+        tables = "".join(f"## Table {t}\n\n| Run{t} | F1 |\n|---|---|\n| M1-home | 0.8918 |\n| M2-home | 0.7203 |\n| M3-home | 0.5838 |\n\n" for t in range(3))
+        _w(root / name, tables)
+    return names
+
+
+def order_tried(root: Path, reports: list[str], model: Any) -> list[str]:
+    files = ingest(root)
+    claims, _ = extract(files, reports)
+    checker = run_checks(files, discover_runs(files), claims, {}, root)
+    return [t["table"].split("#")[0] for t in agent.investigate(files, claims, checker, model)["tables"]]
+
+
+def test_reports_take_turns_so_one_cannot_use_the_budget(tmp_path: Path) -> None:
+    reports = several_reports(tmp_path)
+    files = ingest(tmp_path)
+    claims, _ = extract(files, reports)
+    checker = run_checks(files, discover_runs(files), claims, {}, tmp_path)
+    order = [u.report for u in agent._take_turns(agent.units_to_investigate(files, claims, checker.findings))]
+    assert order == ["a.md", "b.md", "a.md", "b.md", "a.md", "b.md"]
+
+
+def test_a_report_with_no_record_goes_to_the_back(tmp_path: Path) -> None:
+    reports = several_reports(tmp_path)
+    model = Scripted([[("finish", {"reason": "none"})]] * 6)
+    assert order_tried(tmp_path, reports, model) == ["a.md", "b.md", "a.md", "b.md", "a.md", "b.md"]
+    third = tmp_path / "third"
+    third.mkdir()
+    (third / "out").mkdir()
+    reports = several_reports(third)
+    _w(third / "c.md", "## Only\n\n| Run | F1 |\n|---|---|\n| M1-home | 0.8918 |\n| M2-home | 0.7203 |\n| M3-home | 0.5838 |\n")
+    order = order_tried(third, reports + ["c.md"], Scripted([[("finish", {"reason": "none"})]] * 7))
+    assert order[:3] == ["a.md", "b.md", "c.md"]
+
+
+def test_a_repeated_read_returns_nothing_new(tmp_path: Path) -> None:
+    root = project(tmp_path)
+    (root / "note.txt").write_text("the content of this note\n", encoding="utf-8")
+    files, claims, checker = setup(root)
+    tools = agent.Tools(files, checker.index, agent.Limits())
+    assert "content of this note" in tools.run("read_lines", {"path": "note.txt"})
+    assert "content of this note" not in tools.run("read_lines", {"path": "note.txt"})
+    assert "content of this note" in tools.run("read_lines", {"path": "note.txt", "start": 1, "count": 5})
+
+
+def test_the_model_is_told_when_turns_run_out(tmp_path: Path) -> None:
+    files, claims, checker = setup(project(tmp_path))
+    model = Scripted([[("list_files", {"contains": str(i)})] for i in range(6)])
+    agent.investigate(files, claims, checker, model)
+    assert "Two turns left" not in model.sent[3] and "Two turns left" in model.sent[4]
+
+
 def test_a_model_failure_leaves_the_rules_result(tmp_path: Path) -> None:
     files, claims, checker = setup(project(tmp_path))
     before = statuses(claims, checker)
@@ -428,6 +483,30 @@ def test_the_daily_cap_stops_requests(tmp_path: Path) -> None:
     model.complete([], [])
     with pytest.raises(llm.BudgetExceeded):
         model.complete([], [])
+
+
+def test_certificates_stay_verified() -> None:
+    import ssl
+    context = llm._tls_context()
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname and context.get_ca_certs() or context.cert_store_stats()["x509_ca"] > 0
+
+
+def test_a_certificate_failure_is_named_and_not_retried(tmp_path: Path) -> None:
+    import ssl
+    calls = []
+
+    def transport(*a: Any) -> dict[str, Any]:
+        calls.append(1)
+        raise urllib.error.URLError(ssl.SSLCertVerificationError("bad"))
+    with pytest.raises(llm.ModelError) as e:
+        client(tmp_path, transport).complete([], [])
+    assert "SSLCertVerificationError" in str(e.value) and len(calls) == 1
+
+
+def test_a_failed_request_counts_nothing_as_sent(tmp_path: Path) -> None:
+    files, claims, checker = setup(project(tmp_path))
+    account = agent.investigate(files, claims, checker, Scripted([llm.ModelError("no")]))
+    assert account["chars_sent"] == 0 and account["requests"] == 0
 
 
 def test_only_model_settings_are_read_from_env(tmp_path: Path) -> None:
