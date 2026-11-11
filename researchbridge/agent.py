@@ -29,7 +29,7 @@ from typing import Any
 
 from . import locate
 from .ingest import Parsed
-from .llm import ModelError
+from .llm import BudgetExceeded, ModelError, RateLimited
 from .model import CONFLICTING, INSUFFICIENT, VERIFIED, Claim, Evidence, Finding, Locator
 from .retrieval import Retriever, readable
 
@@ -102,6 +102,12 @@ class Unit:
     context: str
     table_text: str
     claims: list[Claim]
+    leads: int = 0  # unsettled cells for which the rules found a candidate record but could not choose
+    named: int = 0  # record files the text before the table names, and that exist
+    near_records: bool = False  # the report's folder holds record files (anywhere, for a report at the root)
+
+    def priority(self) -> tuple[int, int, int]:
+        return (self.named > 0, self.near_records, self.leads)
 
 
 @dataclass
@@ -123,18 +129,45 @@ def _table_of(claim: Claim) -> str:
     return claim.context["table"]
 
 
+# What the rules say when a record exists but they cannot tell which one it is: worth a model's time.
+LEAD_INFERENCES = ("有候选来源", "无法唯一确定", "找不到对应条目")
+RECORD_SUFFIXES = {".json", ".jsonl", ".csv", ".tsv", ".txt", ".log"}
+PATH_MENTION = re.compile(r"[\w.\-]+(?:/[\w.\-*{}]+)+/?|[\w.\-]+\.(?:json|jsonl|csv|tsv|txt|log)\b")
+
+
+def _records(files: dict[str, Parsed]) -> list[str]:
+    return [p for p, x in files.items() if PurePosixPath(p).suffix.lower() in RECORD_SUFFIXES and readable(p, x)]
+
+
+def _named_records(text: str, records: list[str]) -> int:
+    """Paths in the report's own words that lead to a record: a file, or a folder holding one."""
+    found = set()
+    for m in PATH_MENTION.findall(text):
+        m = m.strip("`/.").split("*")[0].split("{")[0].rstrip("/_")
+        if len(m) >= 4:
+            found |= {r for r in records if r == m or r.startswith(m + "/") or r.endswith("/" + m) or (len(m) >= 8 and r.startswith(m))}
+    return len(found)
+
+
 def units_to_investigate(files: dict[str, Parsed], claims: list[Claim], findings: list[Finding]) -> list[Unit]:
-    open_ids = {f.claim_id for f in findings if f.check == "table_value" and f.status == INSUFFICIENT}
+    open_findings = {f.claim_id: f for f in findings if f.check == "table_value" and f.status == INSUFFICIENT}
+    open_ids = set(open_findings)
     by_table: dict[str, list[Claim]] = {}
     for c in claims:
         if c.kind == "table_value":
             by_table.setdefault(_table_of(c), []).append(c)
     units = []
+    records = _records(files)
     for table, cs in by_table.items():
         unsettled = [c for c in cs if c.id in open_ids]
         if len({c.context["row"] for c in unsettled}) < 2 and len(unsettled) < 3:
             continue
-        units.append(_unit(files, table, cs))
+        unit = _unit(files, table, cs)
+        unit.leads = sum(1 for c in unsettled if any(s in open_findings[c.id].inference for s in LEAD_INFERENCES))
+        unit.named = _named_records(f"{unit.context}\n{unit.table_text}", records)
+        folder = str(PurePosixPath(unit.report).parent)
+        unit.near_records = folder == "." and bool(records) or any(r.startswith(folder + "/") for r in records)
+        units.append(unit)
     return sorted(units, key=lambda u: (-len(u.claims), u.table))
 
 
@@ -205,6 +238,19 @@ def _said(c: Claim, heading: str) -> str:
     return f"{heading} {said}"
 
 
+def _covers(p: dict[str, Any], c: Claim) -> bool:
+    """Whether a proposal speaks about this cell: its row, and its column and part when the proposal lists them."""
+    row_keys, column_keys, part_keys = (p.get(k) or {} for k in ("row_keys", "column_keys", "part_keys"))
+    part = c.context.get("part", 0)
+    if str(c.context["row"]) not in {str(k) for k in row_keys}:
+        return False
+    if column_keys and str(c.context["column"]) not in {str(k) for k in column_keys}:
+        return False
+    if (part or part_keys) and str(part) not in {str(k) for k in part_keys}:
+        return False
+    return True
+
+
 def assess(p: dict[str, Any], unit: Unit, files: dict[str, Parsed], index: locate.Index) -> Assessment:
     source, pointer = str(p.get("source", "")), str(p.get("pointer", ""))
     row_keys = {str(k): str(v) for k, v in (p.get("row_keys") or {}).items()}
@@ -227,9 +273,7 @@ def assess(p: dict[str, Any], unit: Unit, files: dict[str, Parsed], index: locat
     weak: set[str] = set()
     for c in unit.claims:
         row, column, part = c.context["row"], c.context["column"], c.context.get("part", 0)
-        if row not in row_keys or (column_keys and column not in column_keys) or (part and str(part) not in part_keys):
-            continue
-        if part_keys and str(part) not in part_keys:
+        if not _covers(p, c):
             continue
         key = row_keys[row]
         path = _fill(source, key, column_keys.get(column, ""), part_keys.get(str(part), ""))
@@ -334,6 +378,8 @@ def _offer(checker: Any, unit: Unit, p: dict[str, Any], verdict: Assessment) -> 
     """A mapping the code cannot confirm alone: show it to a person, without changing the status."""
     row_keys = p.get("row_keys") or {}
     for c in unit.claims:
+        if not _covers(p, c):
+            continue
         if c.context["row"] in verdict.needs_person or c.context["column"] in verdict.needs_person:
             old = _open_finding(checker, c)
             if old is not None:
@@ -426,7 +472,9 @@ def investigate(files: dict[str, Parsed], claims: list[Claim], checker: Any, mod
     log: dict[str, Any] = {"model": getattr(model, "model", "unknown"), "tables_open": len(units), "tables_tried": 0, "requests": 0, "input_tokens": 0,
                            "output_tokens": 0, "chars_sent": 0, "seconds": 0.0, "stop": "done", "tables": [], "proposals": []}
     started = time.monotonic()
-    queue = _take_turns(units)
+    queue = _prioritise(units)
+    failures, retried = 0, set()
+    log["errors"] = []
     while queue:
         if log["tables_tried"] >= limits.tables:
             log["stop"] = "table_limit"
@@ -438,15 +486,37 @@ def investigate(files: dict[str, Parsed], claims: list[Claim], checker: Any, mod
         log["tables_tried"] += 1
         tools.asked.clear()
         stop = _investigate_table(unit, files, tools, model, limits, log)
-        if stop in ("model_error", "budget"):
+        if stop in ("rate_limited", "budget"):
             log["stop"] = stop
             break
-        # A table with no record suggests its neighbours have none either: spend the budget on other reports first.
+        if stop == "model_error":
+            # One server error says little about the endpoint: try the next table, and this one again at the end.
+            failures += 1
+            if failures >= 2:
+                log["stop"] = "model_error"
+                break
+            if unit.table not in retried:
+                retried.add(unit.table)
+                queue.append(unit)
+            continue
+        failures = 0
+        # A table with no record suggests its neighbours have none either, unless the text names a file: look elsewhere first.
         if not log["tables"][-1]["proposals"]:
-            queue = [u for u in queue if u.report != unit.report] + [u for u in queue if u.report == unit.report]
+            later = [u for u in queue if u.report == unit.report and not u.named]
+            queue = [u for u in queue if u not in later] + later
     log["seconds"] = round(time.monotonic() - started, 1)
     log["files_read"] = dict(tools.read) if tools else {}
     return log
+
+
+def _prioritise(units: list[Unit]) -> list[Unit]:
+    """The report's own pointers first: text that names a record file, then a folder that holds records, then the rules'
+    leads. Numbers that merely match somewhere are weak, since any project has coincidences. Reports take turns at
+    each level, so one long report cannot use the whole budget."""
+    out: list[Unit] = []
+    for level in sorted({u.priority() for u in units}, reverse=True):
+        out += _take_turns([u for u in units if u.priority() == level])
+    return out
 
 
 def _take_turns(units: list[Unit]) -> list[Unit]:
@@ -475,8 +545,12 @@ def _investigate_table(unit: Unit, files: dict[str, Parsed], tools: Tools, model
             messages.append({"role": "user", "content": "Two turns left for this table. Call propose_mapping if you found the record, otherwise call finish."})
         try:
             reply = model.complete(messages, tool_specs())
+        except (RateLimited, BudgetExceeded) as e:
+            entry["stop"], log["error"] = "rate_limited" if isinstance(e, RateLimited) else "budget", str(e)
+            return entry["stop"]
         except ModelError as e:
             entry["stop"], log["error"] = "model_error", str(e)
+            log["errors"].append({"table": unit.table, "error": str(e)})
             return "model_error"
         log["chars_sent"] += sum(len(str(m.get("content", ""))) for m in messages)  # counted only once it really went out
         log["requests"] += 1

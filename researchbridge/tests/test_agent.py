@@ -121,6 +121,18 @@ def test_a_row_whose_name_shares_nothing_with_its_key_goes_to_a_person(tmp_path:
     assert set(result.values()) == {INSUFFICIENT} and any(f.needs_review and "候选" in " ".join(f.facts) for f in checker.findings)
 
 
+def test_a_candidate_for_one_column_is_shown_only_on_that_column(tmp_path: Path) -> None:
+    """A proposal about the F1 column says nothing about the AUC cells in the same rows."""
+    root = project(tmp_path, rows=("alpha", "beta", "gamma"))
+    mapping = {**MAPPING, "row_keys": {"alpha": "M1_home", "beta": "M2_home", "gamma": "M3_home"}, "column_keys": {"F1": "f1"}}
+    _, verdict, checker = apply(root, mapping)
+    assert not verdict["accepted"]
+    files, claims, _ = setup(root)
+    column = {c.id: c.context["column"] for c in claims}
+    offered = {column[f.claim_id] for f in checker.findings if f.claim_id and "模型提出候选" in " ".join(f.facts)}
+    assert offered == {"F1"}
+
+
 def two_runs(root: Path, rows: dict[str, str], cells: dict[str, tuple[str, str]]) -> None:
     records = {k: {"f1": v[0], "auc": v[1]} for k, v in zip(rows.values(), [(0.91, 0.81), (0.82, 0.72), (0.73, 0.63), (0.64, 0.54)])}
     _w(root / "r.json", {"seed": {"1": records, "2": {k: {"f1": 0.1, "auc": 0.2} for k in records}}})
@@ -378,7 +390,56 @@ def test_a_model_failure_leaves_the_rules_result(tmp_path: Path) -> None:
     files, claims, checker = setup(project(tmp_path))
     before = statuses(claims, checker)
     account = agent.investigate(files, claims, checker, Scripted([llm.RateLimited("429")]))
-    assert account["stop"] == "model_error" and statuses(claims, checker) == before
+    assert account["stop"] == "rate_limited" and account["requests"] == 0 and statuses(claims, checker) == before
+
+
+def test_one_server_error_skips_the_table_and_tries_it_again_later(tmp_path: Path) -> None:
+    reports = several_reports(tmp_path)
+    files = ingest(tmp_path)
+    claims, _ = extract(files, reports)
+    checker = run_checks(files, discover_runs(files), claims, {}, tmp_path)
+    model = Scripted([llm.ModelError("HTTP 500")] + [[("finish", {})]] * 10)
+    account = agent.investigate(files, claims, checker, model)
+    tried = [t["table"] for t in account["tables"]]
+    assert account["stop"] != "model_error" and len(tried) == 7 and tried[0] == tried[-1]
+    assert account["errors"] == [{"table": tried[0], "error": "HTTP 500"}]
+
+
+def test_two_server_errors_in_a_row_end_the_run(tmp_path: Path) -> None:
+    reports = several_reports(tmp_path)
+    files = ingest(tmp_path)
+    claims, _ = extract(files, reports)
+    checker = run_checks(files, discover_runs(files), claims, {}, tmp_path)
+    account = agent.investigate(files, claims, checker, Scripted([llm.ModelError("500"), llm.ModelError("500"), [("finish", {})]]))
+    assert account["stop"] == "model_error" and account["tables_tried"] == 2
+
+
+def test_a_table_whose_text_names_its_record_comes_first(tmp_path: Path) -> None:
+    """Coincidences are everywhere; a path in the report's own words is not."""
+    _w(tmp_path / "out" / "summary.json", {"per_seed": {"42": GRID, "43": OTHER}})
+    (tmp_path / "exp" / "configs").mkdir(parents=True)
+    (tmp_path / "exp" / "configs" / "run.yaml").write_text("lr: 0.1\n", encoding="utf-8")
+    rows = "| Run | F1 |\n|---|---|\n| M1-home | 0.8918 |\n| M2-home | 0.7203 |\n| M3-home | 0.5838 |\n"
+    _w(tmp_path / "exp" / "readme.md", "## No results here\n\n" + rows)
+    _w(tmp_path / "b.md", "## Seed 42\n\nRaw metrics: `out/summary.json`.\n\n" + rows)
+    files = ingest(tmp_path)
+    claims, _ = extract(files, ["exp/readme.md", "b.md"])
+    checker = run_checks(files, discover_runs(files), claims, {}, tmp_path)
+    units = agent._prioritise(agent.units_to_investigate(files, claims, checker.findings))
+    assert [u.report for u in units] == ["b.md", "exp/readme.md"]
+    assert units[0].named == 1 and not units[1].near_records and units[1].named == 0
+
+
+def test_tables_where_the_rules_found_candidates_come_first(tmp_path: Path) -> None:
+    """A record that exists but cannot be chosen is worth a model's time; a table with no record at all is not."""
+    _w(tmp_path / "out" / "summary.json", {"per_seed": {"42": GRID, "43": OTHER}})
+    _w(tmp_path / "a.md", "## Nothing recorded\n\n| Run | F1 |\n|---|---|\n| x1 | 0.1234 |\n| x2 | 0.2345 |\n| x3 | 0.3456 |\n| x4 | 0.4567 |\n")
+    _w(tmp_path / "b.md", "## Seed 42\n\n| Run | F1 |\n|---|---|\n| M1-home | 0.8918 |\n| M2-home | 0.7203 |\n| M3-home | 0.5838 |\n")
+    files = ingest(tmp_path)
+    claims, _ = extract(files, ["a.md", "b.md"])
+    checker = run_checks(files, discover_runs(files), claims, {}, tmp_path)
+    units = agent._prioritise(agent.units_to_investigate(files, claims, checker.findings))
+    assert [u.report for u in units] == ["b.md", "a.md"] and units[0].leads == 3 and units[1].leads == 0
 
 
 def test_bad_tool_arguments_do_not_end_the_run(tmp_path: Path) -> None:
@@ -505,8 +566,8 @@ def test_a_certificate_failure_is_named_and_not_retried(tmp_path: Path) -> None:
 
 def test_a_failed_request_counts_nothing_as_sent(tmp_path: Path) -> None:
     files, claims, checker = setup(project(tmp_path))
-    account = agent.investigate(files, claims, checker, Scripted([llm.ModelError("no")]))
-    assert account["chars_sent"] == 0 and account["requests"] == 0
+    account = agent.investigate(files, claims, checker, Scripted([llm.ModelError("no"), llm.ModelError("no")]))
+    assert account["chars_sent"] == 0 and account["requests"] == 0 and account["stop"] == "model_error"
 
 
 def test_only_model_settings_are_read_from_env(tmp_path: Path) -> None:
