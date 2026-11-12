@@ -1004,3 +1004,79 @@ def test_transposed_rows_must_share_a_parent(tmp_path: Path) -> None:
     by_id = {f.claim_id: f.status for f in ch.findings}
     assert all(by_id[c.id] == VERIFIED for c in claims if c.context["row"] != "拒判")
     assert all(by_id[c.id] != VERIFIED for c in claims if c.context["row"] == "拒判")
+
+
+def ablation_project(root: Path, rows: list[list[object]] | None = None) -> None:
+    """A summary-placement ablation: the runs without summaries were never committed, and one record's name drops a word."""
+    _w(root / "out" / "aggregate_summary.json", [
+        {"method": "base_history_summary_full", "mae_mean": 0.77771},
+        {"method": "base_candidate_summary_full", "mae_mean": 0.78042},
+        {"method": "base_summary_full", "mae_mean": 0.77383},
+        {"method": "traits_summary_full", "mae_mean": 0.98742},
+        {"method": "traits_taste_history_summary_full", "mae_mean": 1.05977},
+        {"method": "traits_taste_candidate_summary_full", "mae_mean": 1.07518},
+    ])
+    _w(root / "report.md", table(["method", "summary placement", "MAE"], rows or [
+        ["base", "none", "0.7816"],
+        ["base", "history only", "0.7777"],
+        ["base", "candidate only", "0.7804"],
+        ["base", "history + candidate", "0.7738"],
+        ["traits", "none", "0.9948"],
+        ["traits", "candidate only", "0.9874"],
+        ["traits + taste", "history only", "1.0598"],
+        ["traits + taste", "candidate only", "1.0752"],
+    ]))
+
+
+def test_a_row_without_its_own_record_is_not_a_conflict_with_another_rows_record(tmp_path: Path) -> None:
+    """The 'none' runs were never committed. The nearest record is another row's, and it holds that row's number."""
+    ablation_project(tmp_path)
+    _, ch = check(tmp_path)
+    assert status_of(ch, "base none", "MAE") == INSUFFICIENT
+    assert status_of(ch, "traits none", "MAE") == INSUFFICIENT
+    assert status_of(ch, "base history only", "MAE") == VERIFIED
+    held = [f for f in ch.findings if f.check == "table_value" and "“base none”" in f.facts[0]]
+    assert held[0].needs_review and "“base history + candidate”一行" in " ".join(held[0].facts)
+
+
+def test_a_record_that_fits_another_row_better_is_not_a_conflict(tmp_path: Path) -> None:
+    """traits_summary_full is the traits candidate-only run, but traits_taste_candidate names the row's words more fully."""
+    ablation_project(tmp_path)
+    _, ch = check(tmp_path)
+    assert status_of(ch, "traits candidate only", "MAE") != CONFLICTING
+    assert status_of(ch, "traits + taste candidate only", "MAE") == VERIFIED
+
+
+def test_two_swapped_rows_are_still_conflicts(tmp_path: Path) -> None:
+    """Each record names its own row better than the row it was swapped into, so this stays an error in the report."""
+    ablation_project(tmp_path, [
+        ["base", "history only", "0.7804"],
+        ["base", "candidate only", "0.7777"],
+        ["base", "history + candidate", "0.7738"],
+        ["traits + taste", "history only", "1.0598"],
+        ["traits + taste", "candidate only", "1.0752"],
+    ])
+    _, ch = check(tmp_path)
+    assert status_of(ch, "base history only", "MAE") == CONFLICTING
+    assert status_of(ch, "base candidate only", "MAE") == CONFLICTING
+
+
+def test_a_record_named_for_this_row_stays_a_conflict_when_another_row_holds_its_number(tmp_path: Path) -> None:
+    """mles_longformer's record holds mles_embeddings' number, but 'longformer' is this row's word: the report is wrong."""
+    (tmp_path / "out.txt").write_text(
+        "name mean std\nbaseline 0.629 0.002\nmles_embeddings 0.640 0.004\nmles_longformer 0.640 0.003\n"
+        "cpc_embeddings 0.602 0.004\nrtd_embeddings 0.631 0.006\n", encoding="utf-8")
+    _w(tmp_path / "report.md", table(["方法", "Accuracy"], [["baseline", "0.629"], ["mles_embeddings", "0.640"],
+                                                           ["mles_longformer", "0.630"], ["cpc_embeddings", "0.602"], ["rtd_embeddings", "0.631"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "mles_longformer", "Accuracy") == CONFLICTING
+
+
+def test_a_record_naming_the_whole_row_stays_a_conflict_when_another_row_reports_the_same_number(tmp_path: Path) -> None:
+    """Uniform's record says 100, and so does ROI-uniform's row. The report's 102.50 for Uniform is still wrong."""
+    (tmp_path / "out.txt").write_text(
+        "name mean std\nuniform 100.00 0.1\nroi_uniform 100.00 0.2\nlocal 45.73 0.3\ngram 43.49 0.4\nrgb 91.15 0.5\n", encoding="utf-8")
+    _w(tmp_path / "report.md", table(["方法", "分数"], [["Uniform", "102.50"], ["ROI-uniform", "100.00"], ["local", "45.73"],
+                                                       ["gram", "43.49"], ["rgb", "91.15"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "Uniform", "分数") == CONFLICTING

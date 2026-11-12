@@ -52,6 +52,7 @@ class Checker:
         self._subject = ""  # what the current project-level check is about (part of the finding's stable key)
         self.index: locate.Index | None = None
         self.col_maps: dict[tuple[str, int], dict[str, Any]] = {}
+        self.columns: dict[tuple[str, Any], list[Claim]] = {}  # every cell of a table column, for checks across rows
         self.pivots: dict[str, dict[str, Any]] = {}
         self.derived: dict[tuple[str, int], dict[str, Any]] = {}
         self.aggregates: dict[tuple[str, int], dict[str, Any]] = {}
@@ -195,6 +196,8 @@ class Checker:
                 sel["actual_sha256"] = actual
                 sel["hash_ok"] = actual is not None and actual == str(sel["record"]["weight_sha256"]).lower()
         tables = [c for c in claims if c.kind == "table_value"]
+        for c in tables:
+            self.columns.setdefault((c.context["table"], c.context["col"]), []).append(c)
         if tables:  # value index and column mappings are shared by every table claim
             self.index = self.tool("build_value_index", {"files": "json/csv aggregate results"},
                                    lambda: locate.build_index(self.files),
@@ -396,6 +399,13 @@ class Checker:
             if rival:
                 return self.add(c, "table_value", INSUFFICIENT, facts + [f"{rival.path}#{rival.pointer} = {rival.value:.6g} 同样匹配这一行，且与报告一致"],
                                 "有另一条同样匹配这一行的记录与报告相符，不能断定报告错了，也不能确定它指哪一条。", "用 decide 说明对应关系", ev + [self._entry_ev(rival)], needs_review=True)
+            owner = self._another_rows_record(c, e, m["scale"], ctoks)
+            if owner:
+                return self.add(c, "table_value", INSUFFICIENT,
+                                facts + [f"这条记录与“{owner.context['row']}”一行报告的 {owner.display} 一致，"
+                                         "而且对那一行名字的符合程度不低于这一行"],
+                                "选到的记录更像是另一行的：这一行可能没有自己的记录，或者行和记录对错了，不能断定报告错了。",
+                                "确认这一行对应的结果记录", ev, needs_review=True)
             return self.add(c, "table_value", CONFLICTING, facts,
                             "同一列其他行与该结果字段一致，这一行不一致。", "核对该行数值或结果文件", ev)
         d = self.derived.get((ctx["table"], ctx["col"]))
@@ -442,6 +452,28 @@ class Checker:
         if ok:
             return self.add(c, "table_value", VERIFIED, facts, "由各条记录重新计算的结果与报告一致；汇总关系由多行数值推断。", evidence=ev)
         self.add(c, "table_value", CONFLICTING, facts, "同一列其他行符合这一计算关系，这一行不符合。", "核对该行数值", ev)
+
+    def _another_rows_record(self, c: Claim, e: locate.Entry, scale: str, ctoks: set[str]) -> Claim | None:
+        """Another row of this column whose reported number the record holds, and whose name it fits at least as well.
+
+        A row whose run was never committed still finds the nearest record by name ("none" matches no method, so the
+        history-only run wins), and that record is another row's. Every word of this row that the record carries must
+        belong to the other row too: a record named mles_longformer is this row's, however well mles_embeddings fits.
+        Rows swapped by mistake do not pass either: each record names its own row by a word the other row lacks. And a
+        record that names every word of this row is this row's, even when another row happens to report its number."""
+        if all(any(locate._token_matches(t, u) for u in e.labels) for t in locate.tokens(c.context["row"])):
+            return None
+        here = {t for t in ctoks if any(locate._token_matches(t, u) for u in e.labels)}
+        for o in self.columns.get((c.context["table"], c.context["col"]), []):
+            if o is c or o.context["row"] == c.context["row"] or o.locator.path != c.locator.path:
+                continue
+            theirs = locate.claim_tokens(o)
+            if not all(any(locate._token_matches(t, u) for u in theirs) for t in here):
+                continue
+            target, places = locate.scaled_target(o.value, o.places, scale)
+            if locate._rounds_to(e.value, target, places) and locate._matched(theirs, e) >= len(here):
+                return o
+        return None
 
     def _disagreeing_copy(self, c: Claim, m: dict[str, Any], ctoks: set[str]) -> tuple[locate.Entry, str] | None:
         for alt in m.get("alternates", []):
