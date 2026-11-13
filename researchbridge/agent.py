@@ -12,6 +12,12 @@ comparison the rules use, and `apply_proposals` turns that into findings. What t
   - a row or column whose name shares no word with its key needs a quote from a file, otherwise a person decides;
   - a conflict found through a proposed mapping always asks for a person's review.
 
+An address may pick a list item, a CSV row or a printed line by its names ([method=x], [block=scores_test]); code
+resolves it to exactly one record or none. It may take another cell of the same report row ({col:epoch}), but never a
+cell it checks and never a number with decimals, and it may not select by the field it reads. One record answers one
+cell. A key per cell ({cell}) is the loosest form, so it is held tighter: it fills part of an address, never all of it,
+never changes folder, and every row needs a name of its own; a name other rows share goes to a person.
+
 Proposals are stored in the report, so a result can be recomputed without calling any model. Budgets stop the loop, and
 any failure leaves the deterministic result as it was.
 """
@@ -23,11 +29,12 @@ import re
 import time
 from collections import Counter
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import PurePosixPath
 from typing import Any
 
 from . import locate
+from .claims import _strip_markup
 from .ingest import Parsed
 from .llm import BudgetExceeded, ModelError, RateLimited
 from .model import CONFLICTING, INSUFFICIENT, VERIFIED, Claim, Evidence, Finding, Locator
@@ -37,7 +44,10 @@ MIN_DISTINCT_MATCHES = 3
 MIN_DISTINCT_WITH_WEAK_NAMES = 6
 MIN_AGREEMENT = 0.8
 STOP_WORDS = {"and", "or", "the", "of", "with", "on", "in", "for", "to", "a", "an", "at", "by"}
-PLACEHOLDER = re.compile(r"\{(row|column|part)\}")
+# {row}, {row.run}, {column}, {part}, {cell}, {cell.file}; {col:epoch} is this report row's epoch cell, {col:epoch:03} pads it.
+PLACEHOLDER = re.compile(r"\{(row|column|part|cell)(?:\.(\w+))?\}|\{col:([^{}:]+)(?::(0\d))?\}")
+SELECTOR = re.compile(r"\[([^\[\]=]+)=([^\[\]]*)\]")
+SELECTORS = re.compile(r"(?:\[[^\[\]=]+=[^\[\]]*\])+")
 
 SYSTEM_PROMPT = """You help check whether numbers in a research report match the project's run records.
 You do not decide whether a number is right. You find WHERE each number should be recorded, and code compares them.
@@ -51,6 +61,14 @@ Rules:
 - If a row or column has no record, leave it out. If the table has no record at all, call finish without a proposal.
 - Use the report's text around the table: it often names the file, the seed, or the split.
 - Pointers: JSON "/a/b/c" (from read_json); CSV "line 12/column"; printed tables "line 26/mean" (from read_lines).
+- Better, pick a record by its names: a JSON list item "/results/[method={row}]/mae"; a CSV row
+  "[dataset={row}][negative_ratio={col:m}]/f1_mean"; a printed table line "[block=scores_test][name={row}]/mean"
+  (name = the words before the line's numbers, block = a heading above the line). Exactly one record must match.
+- {col:NAME} is the text of this report row's NAME column, for rows that share a name and differ by another cell such as
+  m or epoch. {col:epoch:03} pads it to 3 digits ("10" -> "010").
+- A key may be an object of named parts, e.g. {"run": "2024_a", "method": "ours"}, used as {row.run} and {row.method}.
+  When the key depends on both the row and the column, give cell_keys: {"row name": {"column name": key}}, used as {cell}.
+- Never select a record by a reported number, and never by the field you are reading.
 - Prefer the file that holds the aggregate the table reports over per-seed files, unless the table is per seed.
 - Be brief. Call a tool on every turn. You have only a few turns."""
 
@@ -65,10 +83,11 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "start": {"type": "integer"}, "count": {"type": "integer"}}, "required": ["path"]}},
     {"name": "propose_mapping", "description": "Propose where the table's numbers are recorded. Code looks them up, compares them, and returns the assessment. One call covers the columns that share a file and path template.",
      "parameters": {"type": "object", "required": ["source", "pointer", "row_keys"], "properties": {
-         "source": {"type": "string", "description": "File path. May use {row}, {column}, {part}."},
-         "pointer": {"type": "string", "description": "Pointer template, e.g. /aggregate/{row}/{column}/mean."},
-         "row_keys": {"type": "object", "description": "Exact report row name -> the key to substitute for {row}."},
-         "column_keys": {"type": "object", "description": "Exact report column name -> the key to substitute for {column}. Only the listed columns are checked."},
+         "source": {"type": "string", "description": "File path. May use {row}, {column}, {part}, {cell}, {row.NAME}, {col:NAME}."},
+         "pointer": {"type": "string", "description": "Pointer template, e.g. /aggregate/{row}/{column}/mean or /runs/[method={row}]/{column}."},
+         "row_keys": {"type": "object", "description": "Exact report row name -> the key for {row}: a string, or an object of named parts for {row.NAME}."},
+         "column_keys": {"type": "object", "description": "Exact report column name -> the key for {column} (string or object). Only the listed columns are checked."},
+         "cell_keys": {"type": "object", "description": "Only when a key depends on both: row name -> {column name -> key for {cell}}."},
          "part_keys": {"type": "object", "description": "For a cell with several numbers: position from 0 -> the key for {part}."},
          "alias_evidence": {"type": "array", "description": "For a row or column whose name shares no word with its key: a quote from a file saying they are the same.",
                             "items": {"type": "object", "properties": {"row": {"type": "string"}, "path": {"type": "string"}, "quote": {"type": "string"}}}},
@@ -103,6 +122,7 @@ class Unit:
     context: str
     table_text: str
     claims: list[Claim]
+    header: list[str] = field(default_factory=list)  # the table's column names, to read a row's other cells
     leads: int = 0  # unsettled cells for which the rules found a candidate record but could not choose
     named: int = 0  # record files the text before the table names, and that exist
     near_records: bool = False  # the report's folder holds record files (anywhere, for a report at the root)
@@ -183,12 +203,182 @@ def _unit(files: dict[str, Parsed], table: str, cs: list[Claim]) -> Unit:
     heading = lines[heading_at].strip("# ").strip() if heading_at is not None else ""
     context = "\n".join(lines[(heading_at or 0) + 1 if heading_at is not None else max(0, start - 12):start]).strip()[-1200:]
     rows = "\n".join(lines[start:last + 1])
-    return Unit(table, report, heading, context, rows, cs)
+    return Unit(table, report, heading, context, rows, cs, header=_cells(lines[start]))
+
+
+def _cells(line: str) -> list[str]:
+    return [_strip_markup(x) for x in line.strip().strip("|").split("|")]
+
+
+def _plain(name: str) -> str:
+    return re.sub(r"\s+", " ", str(name)).strip().lower()
 
 
 # ------------------------------------------------------------------ the deterministic part
-def _fill(template: str, row: str, column: str, part: str) -> str:
-    return PLACEHOLDER.sub(lambda m: {"row": row, "column": column, "part": part}[m[1]], template)
+class Unfit(Exception):
+    """A proposal that breaks a rule of the address format. The whole proposal is rejected, with this as the reason."""
+
+
+def _as_dict(x: Any) -> dict:
+    return x if isinstance(x, dict) else {}
+
+
+def _key(k: Any) -> Any:
+    return {str(a): str(b) for a, b in k.items()} if isinstance(k, dict) else str(k)
+
+
+def _key_text(k: Any, template: str = "", role: str = "") -> str:
+    """The words of a key that name a record. Of an object, only the parts the template uses: a part that addresses
+    nothing could say anything, and must not make a name fit."""
+    if not isinstance(k, dict):
+        return k
+    parts = {m[2] or "key" for m in PLACEHOLDER.finditer(template) if m[1] == role}
+    return " ".join(v for name, v in k.items() if name in parts)
+
+
+def _keys(p: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, str], dict[str, dict[str, Any]]]:
+    rows = {str(r): _key(k) for r, k in _as_dict(p.get("row_keys")).items()}
+    columns = {str(c): _key(k) for c, k in _as_dict(p.get("column_keys")).items()}
+    parts = {str(n): str(k) for n, k in _as_dict(p.get("part_keys")).items()}
+    cells = {str(r): {str(c): _key(k) for c, k in _as_dict(by).items()} for r, by in _as_dict(p.get("cell_keys")).items()}
+    return rows, columns, parts, {r: by for r, by in cells.items() if by}
+
+
+def _cell_keys(p: dict[str, Any], c: Claim) -> dict[str, Any] | None:
+    """The keys a proposal gives one cell, or None when it does not speak about that cell. With cell_keys, it speaks
+    about exactly the cells listed there; otherwise about its rows, and its columns and parts when it lists them."""
+    rows, columns, parts, cells = _keys(p)
+    row, column, part = str(c.context["row"]), str(c.context["column"]), str(c.context.get("part", 0))
+    if cells:
+        if column not in cells.get(row, {}):
+            return None
+    elif row not in rows or (columns and column not in columns):
+        return None
+    if (c.context.get("part", 0) or parts) and part not in parts:
+        return None
+    return {"row": rows.get(row, ""), "column": columns.get(column, ""), "part": parts.get(part, ""), "cell": cells.get(row, {}).get(column, "")}
+
+
+def _is_decimal(text: str) -> bool:
+    try:
+        return Decimal(text.strip().replace("−", "-")).as_tuple().exponent < 0
+    except (InvalidOperation, ValueError):
+        return False
+
+
+def _fill(template: str, keys: dict[str, Any], row_cells: dict[str, str]) -> str:
+    def sub(m: re.Match) -> str:
+        if m[3] is not None:
+            said = row_cells.get(_plain(m[3]))
+            if said is None:
+                raise Unfit(f"报告这一行没有“{m[3]}”列")
+            if _is_decimal(said):
+                raise Unfit(f"“{m[3]}”列是带小数的数：不能用报告里的数值去选记录")
+            return said.zfill(int(m[4])) if m[4] and said.isdigit() else said
+        k = keys[m[1]]
+        if m[2]:
+            return k.get(m[2], "") if isinstance(k, dict) else ""
+        return k.get("key", "") if isinstance(k, dict) else k
+    return PLACEHOLDER.sub(sub, template)
+
+
+def _row_cells(files: dict[str, Parsed], unit: Unit, c: Claim) -> dict[str, str]:
+    """This report row's cells by column name, for {col:NAME}."""
+    return {_plain(h): v for h, v in zip(unit.header, _cells(files[unit.report].lines[c.locator.line - 1])) if h}
+
+
+def _segments(pointer: str) -> list[str]:
+    """A pointer split at the slashes that are not inside a selector."""
+    out, here, depth = [], "", 0
+    for ch in pointer:
+        depth += (ch == "[") - (ch == "]")
+        if ch == "/" and depth == 0:
+            out.append(here)
+            here = ""
+        else:
+            here += ch
+    return out + [here]
+
+
+def _check_selectors(pointer: str) -> None:
+    segments = [s for s in _segments(pointer) if s]
+    for s in segments:
+        for name, value in SELECTOR.findall(s):
+            if _is_decimal(value):
+                raise Unfit(f"[{name}={value}]：不能按数值选记录")
+    if segments and not SELECTORS.fullmatch(segments[-1]):
+        if segments[-1] in {name for s in segments for name, _ in SELECTOR.findall(s)}:
+            raise Unfit(f"读取的字段 {segments[-1]} 同时被用来选记录")
+
+
+def _same(found: Any, said: str) -> bool:
+    if found is None or isinstance(found, (bool, dict, list)):
+        return False
+    if str(found).strip() == said.strip():
+        return True
+    try:
+        return Decimal(str(found).strip()) == Decimal(said.strip())
+    except (InvalidOperation, ValueError):
+        return False
+
+
+def _pick(items: Any, conditions: list[tuple[str, str]]) -> int | None:
+    """The one item of a list whose fields have these values; None when there is not exactly one."""
+    if not isinstance(items, list):
+        return None
+    hits = [i for i, x in enumerate(items) if isinstance(x, dict) and all(_same(x.get(f), v) for f, v in conditions)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _line_name(line: str) -> str:
+    """The words before a printed row's first number, as the index reads them."""
+    words = re.findall(r"\[[^\]]*\]|\S+", line)
+    return " ".join(words[:next((k for k, w in enumerate(words) if locate.NUMBER.fullmatch(w)), len(words))])
+
+
+def _resolve(files: dict[str, Parsed], index: locate.Index, path: str, pointer: str) -> str | None:
+    """The index's own address for a pointer that selects records by name; None when not exactly one record matches."""
+    if "[" not in pointer:
+        return pointer
+    parsed = files.get(path)
+    if parsed is None:
+        return None
+    segments = _segments(pointer)
+    kind = parsed.artifact.kind
+    if kind == "json":
+        here, out = parsed.data, []
+        for s in segments[1:] if pointer.startswith("/") else segments:
+            if SELECTORS.fullmatch(s):
+                i = _pick(here, SELECTOR.findall(s))
+                if i is None:
+                    return None
+                out.append(str(i))
+                here = here[i]
+            elif isinstance(here, list) and s.isdigit() and int(s) < len(here):
+                out.append(s)
+                here = here[int(s)]
+            elif isinstance(here, dict) and s in here:
+                out.append(s)
+                here = here[s]
+            else:
+                return None
+        return "/" + "/".join(out)
+    if len(segments) != 2 or not SELECTORS.fullmatch(segments[0]):
+        return None
+    conditions, column = SELECTOR.findall(segments[0]), segments[1]
+    if kind == "csv":
+        i = _pick(parsed.data, conditions)
+        return None if i is None else f"line {i + 2}/{column}"
+    # A printed table: name is the words before the line's numbers, block a heading above it.
+    lines = set()
+    for e in index.by_path.get(path, []):
+        if not (e.line and len(e.keys) >= 2 and e.keys[-2].isdigit() and e.keys[-1] == column):
+            continue
+        name = _plain(_line_name(parsed.lines[e.line - 1]))
+        blocks = {_plain(k) for k in e.keys[:-2]}
+        if all((f == "name" and _plain(v) in (name, *name.split())) or (f == "block" and _plain(v) in blocks) for f, v in conditions):
+            lines.add(e.line)
+    return f"line {lines.pop()}/{column}" if len(lines) == 1 else None
 
 
 def _names(name: str, key: str) -> bool:
@@ -249,53 +439,70 @@ def _said(c: Claim, heading: str) -> str:
 
 
 def _covers(p: dict[str, Any], c: Claim) -> bool:
-    """Whether a proposal speaks about this cell: its row, and its column and part when the proposal lists them."""
-    row_keys, column_keys, part_keys = (p.get(k) or {} for k in ("row_keys", "column_keys", "part_keys"))
-    part = c.context.get("part", 0)
-    if str(c.context["row"]) not in {str(k) for k in row_keys}:
-        return False
-    if column_keys and str(c.context["column"]) not in {str(k) for k in column_keys}:
-        return False
-    if (part or part_keys) and str(part) not in {str(k) for k in part_keys}:
-        return False
-    return True
+    """Whether a proposal speaks about this cell."""
+    return _cell_keys(p, c) is not None
 
 
 def assess(p: dict[str, Any], unit: Unit, files: dict[str, Parsed], index: locate.Index) -> Assessment:
+    try:
+        return _assess(p, unit, files, index)
+    except Unfit as e:
+        return Assessment(False, str(e))
+
+
+def _assess(p: dict[str, Any], unit: Unit, files: dict[str, Parsed], index: locate.Index) -> Assessment:
     source, pointer = str(p.get("source", "")), str(p.get("pointer", ""))
-    row_keys = {str(k): str(v) for k, v in (p.get("row_keys") or {}).items()}
-    column_keys = {str(k): str(v) for k, v in (p.get("column_keys") or {}).items()}
-    part_keys = {str(k): str(v) for k, v in (p.get("part_keys") or {}).items()}
-    if not row_keys:
+    row_keys, column_keys, _, cell_keys = _keys(p)
+    if not row_keys and not cell_keys:
         return Assessment(False, "没有给出行的对应关系")
     template = source + pointer
-    if len(row_keys) > 1 and "{row}" not in template and "{part}" not in template:
+    used = {m[1] or "col" for m in PLACEHOLDER.finditer(template)}
+    covered = [c for c in unit.claims if _covers(p, c)]
+    if len(row_keys) + len(cell_keys) > 1 and not used & {"row", "cell", "col", "part"}:
         return Assessment(False, "模板不随行变化：所有行会读到同一个数")
-    if len(set(row_keys.values())) < len(row_keys) and "{row}" in template:
+    checked = {_plain(c.context["column"]) for c in covered}
+    for m in PLACEHOLDER.finditer(template):
+        if m[3] is not None and _plain(m[3]) in checked:
+            return Assessment(False, f"用来选记录的“{m[3]}”列也在要核对的列里")
+    if len({c.context["column"] for c in covered}) > 1 and not used & {"column", "cell", "part"}:
+        return Assessment(False, "模板不随列变化：各列会读到同一个数")
+    if len({json.dumps(k, sort_keys=True) for k in row_keys.values()}) < len(row_keys) and "row" in used:
         return Assessment(False, "多行对应到了同一个键")
-    if "{column}" in template and not column_keys:
+    if "column" in used and not column_keys:
         return Assessment(False, "模板用了 {column}，但没有给出列的对应关系")
+    if "cell" in used:
+        # A cell key fills part of an address, never all of it: each cell could otherwise pick any file that holds its number.
+        if not all(re.search(r"[0-9A-Za-z]", PLACEHOLDER.sub("", t)) for t in (source, pointer)):
+            return Assessment(False, "用了格子的键时，文件和位置都要写出固定的部分")
+        in_source = {m[2] or "key" for m in PLACEHOLDER.finditer(source) if m[1] == "cell"}
+        if any("/" in (k.get(part, "") if isinstance(k, dict) else (k if part == "key" else ""))
+               for by in cell_keys.values() for k in by.values() for part in in_source):
+            return Assessment(False, "格子的键不能换文件夹：填进文件路径的部分不能有 /")
     aliases = {str(e.get("row")): e for e in (p.get("alias_evidence") or []) if isinstance(e, dict)}
     entries: dict[tuple[str, str], list[locate.Entry]] = {}
+    holder: dict[int, Claim] = {}  # one record answers one cell
     out = Assessment(False, "")
     needs_person: set[str] = set()
     rows_here = sorted({c.context["row"] for c in unit.claims})
     weak: set[str] = set()
     wrong_keys: set[str] = set()  # a proposal that misreads some rows has to show more for the rest
-    for c in unit.claims:
-        row, column, part = c.context["row"], c.context["column"], c.context.get("part", 0)
-        if not _covers(p, c):
-            continue
-        key = row_keys[row]
-        path = _fill(source, key, column_keys.get(column, ""), part_keys.get(str(part), ""))
-        at = _fill(pointer, key, column_keys.get(column, ""), part_keys.get(str(part), ""))
+    for c in covered:
+        row, column = c.context["row"], c.context["column"]
+        keys = _cell_keys(p, c)
+        row_cells = _row_cells(files, unit, c)
+        path, at = _fill(source, keys, row_cells), _fill(pointer, keys, row_cells)
+        _check_selectors(at)
         if (path, at) not in entries:
-            entries[(path, at)] = [e for e in index.by_path.get(path, []) if e.pointer == at]
+            resolved = _resolve(files, index, path, at)
+            entries[(path, at)] = [e for e in index.by_path.get(path, []) if e.pointer == resolved] if resolved else []
         found = entries[(path, at)]
         if len(found) != 1 or found[0].text == "nth" or not locate._usable_for(found[0], c.locator.path) or locate._describes_another(c, found[0]):
             out.missing += 1
             continue
         e = found[0]
+        if holder.setdefault(id(e), c) is not c:
+            return Assessment(False, f"同一条记录 {e.path}#{e.pointer} 对应了报告里的两格")
+        key = f"{_key_text(keys['row'], template, 'row')} {_key_text(keys['cell'], template, 'cell')}".strip()
         name = f"{key} {_record_name(files, e)}"
         fit = "strong" if _quote_links(files, row, key, aliases.get(row, {})) else _name_fit(row, name, rows_here)
         # The record is another row of this table, or the file prints a line of its own for this row:
@@ -308,10 +515,15 @@ def assess(p: dict[str, Any], unit: Unit, files: dict[str, Parsed], index: locat
         if not fit:
             needs_person.add(row)
             continue
+        if fit == "weak" and "cell" in used:
+            # A shared name was believed because one key had to fit several numbers. A key per cell fits one number each.
+            needs_person.add(row)
+            continue
         if fit == "weak":
             weak.add(row)
-        if column_keys and not _names(f"{c.context.get('group', '')} {column}", column_keys[column]) \
-                and not _quote_links(files, column, column_keys[column], aliases.get(column, {})):
+        column_key = f"{_key_text(keys['column'], template, 'column')} {_key_text(keys['cell'], template, 'cell')}".strip()
+        if (column_keys or cell_keys) and not _names(f"{c.context.get('group', '')} {column}", column_key) \
+                and not _quote_links(files, column, column_key, aliases.get(column, {})):
             needs_person.add(column)
             continue
         wrong = locate.meaning_mismatch(_said(c, unit.heading), f"{PurePosixPath(path).stem} {at}")
@@ -395,14 +607,16 @@ def _settle(checker: Any, unit: Unit, p: dict[str, Any], verdict: Assessment) ->
 
 def _offer(checker: Any, unit: Unit, p: dict[str, Any], verdict: Assessment) -> None:
     """A mapping the code cannot confirm alone: show it to a person, without changing the status."""
-    row_keys = p.get("row_keys") or {}
     for c in unit.claims:
-        if not _covers(p, c):
+        keys = _cell_keys(p, c)
+        if keys is None:
             continue
         if c.context["row"] in verdict.needs_person or c.context["column"] in verdict.needs_person:
             old = _open_finding(checker, c)
             if old is not None:
-                old.facts.append(f"模型提出候选：{p.get('source')}#{p.get('pointer')}，这一行对应 “{row_keys.get(c.context['row'])}”；名称和键没有共同的词，也没有可核对的引文，代码不能确认")
+                template = f"{p.get('source', '')}{p.get('pointer', '')}"
+                key = " ".join(_key_text(keys[k], template, k) for k in ("row", "cell") if keys[k])
+                old.facts.append(f"模型提出候选：{p.get('source')}#{p.get('pointer')}，这一格对应 “{key}”；名称和键没有共同的词，也没有可核对的引文，代码不能确认")
                 old.action = "人工确认这个对应关系"
                 old.needs_review = True
 
@@ -468,6 +682,10 @@ def _shape(x: Any, depth: int) -> Any:
     if isinstance(x, list):
         if x and all(isinstance(v, (int, float)) for v in x):
             return x[:12]
+        if x and all(isinstance(v, dict) for v in x):
+            # The items' names, so that one can be picked as [field=value] instead of by position.
+            names = [{k: v for k, v in item.items() if isinstance(v, str) and len(v) <= 80} for item in x[:40]]
+            return [f"列表，共 {len(x)} 项", _shape(x[0], depth - 1), {"text fields of each item, for [field=value]": names}]
         return [f"列表，共 {len(x)} 项"] + [_shape(v, depth - 1) for v in x[:2]]
     return x[:80] if isinstance(x, str) else x
 
