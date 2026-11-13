@@ -7,6 +7,7 @@ and each cell is then checked against that key: equal is verified, different is 
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 import statistics
@@ -405,8 +406,30 @@ def scaled_target(value: Decimal, places: int, scale: str) -> tuple[Decimal, int
     return value, places
 
 
+_SHAPES: dict[frozenset[str], tuple[frozenset[str], frozenset[str]]] = {}
+
+
+def _shape(labels: frozenset[str]) -> tuple[frozenset[str], frozenset[str]]:
+    """A label set's first letters and five-letter prefixes, computed once per distinct set."""
+    shape = _SHAPES.get(labels)
+    if shape is None:
+        shape = _SHAPES[labels] = (frozenset(u[0] for u in labels if u), frozenset(u[:5] for u in labels if len(u) >= 5))
+    return shape
+
+
+def names_word(t: str, labels: frozenset[str]) -> bool:
+    """any(_token_matches(t, u) for u in labels), without comparing t with every label: equal, an initial standing
+    for the word, or the same first five letters."""
+    if t in labels:
+        return True
+    if len(t) == 1:
+        return not t.isdigit() and t in _shape(labels)[0]
+    return len(t) >= 5 and t[:5] in _shape(labels)[1]
+
+
 def _matched(claim_tokens: set[str], e: Entry) -> int:
-    return sum(1 for t in claim_tokens if any(_token_matches(t, u) for u in e.labels))
+    labels = e.labels
+    return sum(1 for t in claim_tokens if names_word(t, labels))
 
 
 def label_hits(claim_tokens: set[str], entries: list[Entry]) -> list[Entry]:
@@ -437,6 +460,7 @@ def family(path: str, ctoks: set[str]) -> str:
     return "/".join(parts)
 
 
+@functools.lru_cache(maxsize=None)
 def is_document(path: str) -> bool:
     return PurePosixPath(path).suffix.lower() in DOCUMENT_SUFFIXES
 
@@ -445,9 +469,12 @@ def _usable_for(e: Entry, report: str) -> bool:
     """Can this entry be evidence for this report? A document built from the report would only repeat it: a wrong
     number in a .tex compiles into the PDF and then "verifies". LaTeX is what produces PDFs, so a LaTeX report takes
     no documents at all. Another report may cite a document (an audit of a paper), but not its own output."""
-    if not is_document(e.path):
-        return True
-    doc, source = PurePosixPath(e.path), PurePosixPath(report)
+    return not is_document(e.path) or _document_usable_for(e.path, report)
+
+
+@functools.lru_cache(maxsize=None)
+def _document_usable_for(path: str, report: str) -> bool:
+    doc, source = PurePosixPath(path), PurePosixPath(report)
     if source.suffix.lower() == ".tex":
         return False
     return doc.stem != source.stem and not BUILD_DIRS & {part.lower() for part in doc.parent.parts}
@@ -706,9 +733,15 @@ def entries_for(idx: Index, path: str, tpl: str, ctoks: set[str]) -> list[Entry]
     return idx.located[key]
 
 
-def _aggregate_groups(idx: Index, c: Any) -> dict[tuple[str, str], list[Entry]]:
-    """This row's records grouped by location with numbers wildcarded: seed_1.json and seed_2.json are one group."""
+def _aggregate_groups(idx: Index, c: Any, seen: dict | None = None) -> dict[tuple[str, str], list[Entry]]:
+    """This row's records grouped by location with numbers wildcarded: seed_1.json and seed_2.json are one group.
+    They depend only on the row's words and the report, so `seen` keeps them for the row's other cells."""
     ctoks = claim_tokens(c)
+    if seen is not None:
+        key = (frozenset(ctoks), c.locator.path)
+        if key not in seen:
+            seen[key] = _aggregate_groups(idx, c)
+        return seen[key]
     pool = {id(e): e for t in ctoks for e in idx.by_label.get(t, [])}
     groups: dict[tuple[str, str], list[Entry]] = {}
     for e in label_hits(ctoks, [e for e in pool.values() if _usable_for(e, c.locator.path)]):
@@ -723,6 +756,7 @@ def infer_aggregate_columns(claims: list[Any], idx: Index, maps: dict[tuple[str,
     for c in claims:
         by_col.setdefault((c.context["table"], c.context["col"]), []).append(c)
     out = {}
+    seen: dict[tuple[frozenset[str], str], dict[tuple[str, str], list[Entry]]] = {}  # cells of one row share their groups
     for key, cs in by_col.items():
         if not any(c.context.get("std") or MEAN_HEADER.search(c.context["column"]) for c in cs):
             continue
@@ -731,7 +765,7 @@ def infer_aggregate_columns(claims: list[Any], idx: Index, maps: dict[tuple[str,
             continue
         votes: Counter = Counter()
         for c in cs:
-            groups = _aggregate_groups(idx, c)
+            groups = _aggregate_groups(idx, c, seen)
             for sc in scale_options(c.context.get("scale", "1")):
                 target, places = scaled_target(c.value, c.places, sc)
                 votes.update((g, sc) for g, es in groups.items() if _rounds_to(statistics.fmean(e.value for e in es), target, places))

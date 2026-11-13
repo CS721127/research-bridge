@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from researchbridge import mutation, report as rpt
+from researchbridge import locate, mutation, report as rpt
 from researchbridge.claims import extract
 from researchbridge.ingest import ingest
 from researchbridge.model import CONFLICTING, INSUFFICIENT, VERIFIED
@@ -1080,3 +1080,15 @@ def test_a_record_naming_the_whole_row_stays_a_conflict_when_another_row_reports
                                                        ["gram", "43.49"], ["rgb", "91.15"]]))
     _, ch = check(tmp_path)
     assert status_of(ch, "Uniform", "分数") == CONFLICTING
+
+
+def test_the_fast_word_check_agrees_with_the_word_by_word_one() -> None:
+    """names_word replaces a loop over every label; it must give the same answer for every kind of word."""
+    import random
+    rng = random.Random(7)
+    pool = ["e", "endpoint", "2", "25", "a", "alpha", "alphabet", "alpine", "m1", "home", "stytr2", "stytr", "styt", "数据", "数",
+            "macro", "macroscopic", "mae", "x", "seed42", "seed43", "12345", "12346", "1234", "valid", "validation"]
+    for _ in range(4000):
+        labels = frozenset(rng.sample(pool, rng.randint(0, 6)))
+        t = rng.choice(pool + ["b", "9", "alphz", "macrx"])
+        assert locate.names_word(t, labels) == any(locate._token_matches(t, u) for u in labels), (t, labels)
