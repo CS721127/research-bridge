@@ -231,3 +231,51 @@ def test_a_shared_name_is_not_enough_for_a_cell_key(tmp_path: Path) -> None:
                "cell_keys": {f"{r} loss": {c: names[(r, c)] for c in ("hidden 1024", "hidden 2048")} for r in ("contrastive", "softmax")}}
     verdict = assess(tmp_path, mapping)
     assert "contrastive loss" in verdict.needs_person and not verdict.accepted
+
+
+# ---------------------------------------------------------------- what the model is told when an address finds nothing
+VALUES = ("0.7900", "0.7910", "0.7925", "0.7933", "0.7930", "0.7940", "0.7955", "0.7953", "0.79", "0.791")
+
+
+def told(verdict: agent.Assessment) -> str:
+    import json
+    return json.dumps(verdict.summary(), ensure_ascii=False)
+
+
+def test_an_address_that_matches_two_lines_says_which_headings_differ(tmp_path: Path) -> None:
+    verdict = assess(printed(tmp_path), {**PRINTED, "pointer": "[name={row}__{col:epoch:03}]/{column}"})
+    assert verdict.why_missing == {"several": 4}
+    assert "scores_test" in told(verdict) and "scores_valid" in told(verdict) and "[block=...]" in told(verdict)
+
+
+def test_a_printed_table_says_which_fields_it_selects_by(tmp_path: Path) -> None:
+    verdict = assess(printed(tmp_path), {**PRINTED, "pointer": "[model_name=lgbm][feature_name={row}__{col:epoch:03}]/{column}"})
+    assert verdict.why_missing == {"malformed": 4} and "name and block only" in told(verdict)
+
+
+def test_text_before_a_selector_is_called_malformed(tmp_path: Path) -> None:
+    verdict = assess(printed(tmp_path), {**PRINTED, "pointer": "line [block=scores_test][name={row}__{col:epoch:03}]/{column}"})
+    assert verdict.why_missing == {"malformed": 4} and "nothing before the brackets" in told(verdict)
+
+
+def test_a_list_selector_that_matches_nothing_shows_the_fields_it_could_use(tmp_path: Path) -> None:
+    verdict = assess(listed(tmp_path), {**LISTED, "pointer": "/runs/[name={row}][seed=42]/{column}"})
+    assert verdict.why_missing == {"none": 6} and "'method'" in told(verdict)
+
+
+def test_a_csv_address_names_the_columns_it_has(tmp_path: Path) -> None:
+    verdict = assess(csv_project(tmp_path), {**CSV, "pointer": "[dataset={row}][m={col:m}]/{column}"})
+    assert verdict.why_missing == {"malformed": 6} and "negative_ratio" in told(verdict)
+
+
+def test_the_explanation_never_carries_a_value(tmp_path: Path) -> None:
+    """Saying which numbers differ would invite fitting to the report; saying where an address went wrong does not."""
+    printed(tmp_path)
+    for pointer in ("[name={row}__{col:epoch:03}]/{column}", "[block=scores_test][name=nope]/{column}", "[block=scores_test][name={row}__{col:epoch:03}]/t_pm"):
+        text = told(assess(tmp_path, {**PRINTED, "pointer": pointer}))
+        assert not any(v in text for v in VALUES), text
+
+
+def test_a_line_that_matches_nothing_shows_the_names_there(tmp_path: Path) -> None:
+    verdict = assess(printed(tmp_path), {**PRINTED, "pointer": "/[block=scores_test][name=mles_{col:epoch:03}]/{column}"})
+    assert verdict.why_missing == {"none": 4} and "contrastive__010" in told(verdict)

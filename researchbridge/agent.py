@@ -69,6 +69,7 @@ Rules:
 - A key may be an object of named parts, e.g. {"run": "2024_a", "method": "ours"}, used as {row.run} and {row.method}.
   When the key depends on both the row and the column, give cell_keys: {"row name": {"column name": key}}, used as {cell}.
 - Never select a record by a reported number, and never by the field you are reading.
+- If propose_mapping answers with why_missing, its examples say where your addresses went wrong: fix those and propose again.
 - Prefer the file that holds the aggregate the table reports over per-seed files, unless the table is per seed.
 - Be brief. Call a tool on every turn. You have only a few turns."""
 
@@ -140,10 +141,20 @@ class Assessment:
     missing: int = 0
     needs_person: list[str] = field(default_factory=list)
     cells: list[dict[str, Any]] = field(default_factory=list)
+    why_missing: Counter = field(default_factory=Counter)  # kind -> cells whose address found no single record
+    examples: dict[str, str] = field(default_factory=dict)  # kind -> the first such address and why
 
     def summary(self) -> dict[str, Any]:
-        return {"accepted": self.accepted, "reason": self.reason, "matches": self.matches, "mismatches": self.mismatches,
-                "missing": self.missing, "rows_needing_a_person": self.needs_person}
+        out = {"accepted": self.accepted, "reason": self.reason, "matches": self.matches, "mismatches": self.mismatches,
+               "missing": self.missing, "rows_needing_a_person": self.needs_person}
+        if self.why_missing:
+            out["why_missing"] = dict(self.why_missing)
+            out["examples"] = list(self.examples.values())[:3]
+        return out
+
+    def note(self, kind: str, why: str) -> None:
+        self.why_missing[kind] += 1
+        self.examples.setdefault(kind, why)
 
 
 def _table_of(claim: Claim) -> str:
@@ -338,47 +349,86 @@ def _line_name(line: str) -> str:
 
 def _resolve(files: dict[str, Parsed], index: locate.Index, path: str, pointer: str) -> str | None:
     """The index's own address for a pointer that selects records by name; None when not exactly one record matches."""
+    return _explain(files, index, path, pointer)[0]
+
+
+def _explain(files: dict[str, Parsed], index: locate.Index, path: str, pointer: str) -> tuple[str | None, tuple[str, str]]:
+    """(the index's address, or None) and, when None, (kind, why) for the model. The why names keys, blocks and
+    columns, never a value: it says where an address went wrong, not what the record holds."""
+    def fail(kind: str, why: str) -> tuple[None, tuple[str, str]]:
+        return None, (kind, f"{path}#{pointer}: {why}")
     if "[" not in pointer:
-        return pointer
+        return pointer, ("", "")
     parsed = files.get(path)
-    if parsed is None:
-        return None
+    if parsed is None or not readable(path, parsed):
+        return fail("no_file", "no such readable file")
     segments = _segments(pointer)
     kind = parsed.artifact.kind
     if kind == "json":
         here, out = parsed.data, []
         for s in segments[1:] if pointer.startswith("/") else segments:
+            where = "/" + "/".join(out)
             if SELECTORS.fullmatch(s):
-                i = _pick(here, SELECTOR.findall(s))
-                if i is None:
-                    return None
-                out.append(str(i))
-                here = here[i]
+                if not isinstance(here, list):
+                    return fail("malformed", f"{s} selects from a list, but {where} is not a list")
+                hits = [i for i, x in enumerate(here) if isinstance(x, dict) and all(_same(x.get(f), v) for f, v in SELECTOR.findall(s))]
+                if len(hits) != 1:
+                    fields = sorted({k for x in here[:40] if isinstance(x, dict) for k, v in x.items() if isinstance(v, str)})
+                    return fail("none" if not hits else "several", f"{s} under {where} matched {len(hits)} of {len(here)} items"
+                                + (f"; their text fields are {fields[:12]}" if not hits else "; add a field that tells them apart"))
+                out.append(str(hits[0]))
+                here = here[hits[0]]
             elif isinstance(here, list) and s.isdigit() and int(s) < len(here):
                 out.append(s)
                 here = here[int(s)]
             elif isinstance(here, dict) and s in here:
                 out.append(s)
                 here = here[s]
+            elif isinstance(here, list):
+                return fail("malformed", f"{where} is a list of {len(here)} items: use an index or [field=value], not {s!r}")
             else:
-                return None
-        return "/" + "/".join(out)
+                keys = sorted(map(str, here))[:12] if isinstance(here, dict) else []
+                return fail("none", f"no key {s!r} under {where}" + (f"; keys there include {keys}" if keys else ""))
+        return "/" + "/".join(out), ("", "")
+    shape = "[field=value]/column" if kind == "csv" else "[block=...][name=...]/column"
+    if segments and segments[0] == "":  # "/[...]/column" means the same here: a row has no path above it
+        segments = segments[1:]
     if len(segments) != 2 or not SELECTORS.fullmatch(segments[0]):
-        return None
+        return fail("malformed", f"an address in this file is {shape}, with nothing before the brackets")
     conditions, column = SELECTOR.findall(segments[0]), segments[1]
     if kind == "csv":
-        i = _pick(parsed.data, conditions)
-        return None if i is None else f"line {i + 2}/{column}"
+        rows = parsed.data if isinstance(parsed.data, list) else []
+        header = list(rows[0]) if rows and isinstance(rows[0], dict) else []
+        unknown = [f for f, _ in conditions if f not in header] + ([column] if column not in header else [])
+        if unknown:
+            return fail("malformed", f"no column {unknown} in this CSV; its columns are {header[:20]}")
+        hits = [i for i, x in enumerate(rows) if isinstance(x, dict) and all(_same(x.get(f), v) for f, v in conditions)]
+        if len(hits) != 1:
+            return fail("none" if not hits else "several", f"matched {len(hits)} of {len(rows)} rows" + ("" if not hits else "; add a column that tells them apart"))
+        return f"line {hits[0] + 2}/{column}", ("", "")
     # A printed table: name is the words before the line's numbers, block a heading above it.
-    lines = set()
-    for e in index.by_path.get(path, []):
-        if not (e.line and len(e.keys) >= 2 and e.keys[-2].isdigit() and e.keys[-1] == column):
+    unknown = sorted({f for f, _ in conditions} - {"name", "block"})
+    if unknown:
+        return fail("malformed", f"a printed table selects by name and block only, not {unknown}")
+    printed = [e for e in index.by_path.get(path, []) if e.line and len(e.keys) >= 2 and e.keys[-2].isdigit()]
+    if not printed:
+        return fail("malformed", "this file has no printed table the index can read")
+    if not any(e.keys[-1] == column for e in printed):
+        return fail("malformed", f"no column {column!r}; the printed columns are {sorted({e.keys[-1] for e in printed})[:12]}")
+    lines: dict[int, tuple[str, ...]] = {}
+    for e in printed:
+        if e.keys[-1] != column:
             continue
         name = _plain(_line_name(parsed.lines[e.line - 1]))
         blocks = {_plain(k) for k in e.keys[:-2]}
         if all((f == "name" and _plain(v) in (name, *name.split())) or (f == "block" and _plain(v) in blocks) for f, v in conditions):
-            lines.add(e.line)
-    return f"line {lines.pop()}/{column}" if len(lines) == 1 else None
+            lines[e.line] = e.keys[:-2]
+    if len(lines) == 1:
+        return f"line {next(iter(lines))}/{column}", ("", "")
+    if not lines:
+        names = sorted({_line_name(parsed.lines[e.line - 1]).split()[-1] for e in printed if e.keys[-1] == column and _line_name(parsed.lines[e.line - 1])})
+        return fail("none", f"matched no line; names in this file include {names[:8]}")
+    return fail("several", f"matched {len(lines)} lines, under the headings {sorted(set(lines.values()))[:4]}; add [block=...]")
 
 
 def _names(name: str, key: str) -> bool:
@@ -493,11 +543,21 @@ def _assess(p: dict[str, Any], unit: Unit, files: dict[str, Parsed], index: loca
         path, at = _fill(source, keys, row_cells), _fill(pointer, keys, row_cells)
         _check_selectors(at)
         if (path, at) not in entries:
-            resolved = _resolve(files, index, path, at)
-            entries[(path, at)] = [e for e in index.by_path.get(path, []) if e.pointer == resolved] if resolved else []
-        found = entries[(path, at)]
-        if len(found) != 1 or found[0].text == "nth" or not locate._usable_for(found[0], c.locator.path) or locate._describes_another(c, found[0]):
+            resolved, why = _explain(files, index, path, at)
+            found = [e for e in index.by_path.get(path, []) if e.pointer == resolved] if resolved else []
+            if resolved and len(found) != 1:
+                why = ("no_file", f"{path}: no such file with records") if path not in index.by_path else \
+                      ("none", f"{path}#{at}: no number recorded at this address")
+            entries[(path, at)] = (found, why)
+        found, why = entries[(path, at)]
+        if len(found) != 1:
             out.missing += 1
+            out.note(*why)
+            continue
+        if found[0].text == "nth" or not locate._usable_for(found[0], c.locator.path) or locate._describes_another(c, found[0]):
+            out.missing += 1
+            out.note("unusable", f"{path}#{at}: this record cannot answer the cell (a number by position in free text, "
+                                 "a document built from the report, or a spread beside a mean)")
             continue
         e = found[0]
         if holder.setdefault(id(e), c) is not c:
