@@ -24,6 +24,7 @@ any failure leaves the deterministic result as it was.
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import time
@@ -43,6 +44,8 @@ from .retrieval import Retriever, readable
 MIN_DISTINCT_MATCHES = 3
 MIN_DISTINCT_WITH_WEAK_NAMES = 6
 MIN_AGREEMENT = 0.8
+MAX_EXAMPLES = 4
+FIXABLE = {"no_file", "malformed", "none", "several"}  # kinds of why_missing that a better address would cure
 STOP_WORDS = {"and", "or", "the", "of", "with", "on", "in", "for", "to", "a", "an", "at", "by"}
 # {row}, {row.run}, {column}, {part}, {cell}, {cell.file}; {col:epoch} is this report row's epoch cell, {col:epoch:03} pads it.
 PLACEHOLDER = re.compile(r"\{(row|column|part|cell)(?:\.(\w+))?\}|\{col:([^{}:]+)(?::(0\d))?\}")
@@ -142,19 +145,23 @@ class Assessment:
     needs_person: list[str] = field(default_factory=list)
     cells: list[dict[str, Any]] = field(default_factory=list)
     why_missing: Counter = field(default_factory=Counter)  # kind -> cells whose address found no single record
-    examples: dict[str, str] = field(default_factory=dict)  # kind -> the first such address and why
+    examples: dict[tuple[str, str], str] = field(default_factory=dict)  # (kind, file) -> the first such address and why
+    # Claim id -> the record this proposal reads for it, and whether the numbers agree. For a person only, never in summary().
+    read: dict[str, tuple[locate.Entry, bool]] = field(default_factory=dict)
 
     def summary(self) -> dict[str, Any]:
         out = {"accepted": self.accepted, "reason": self.reason, "matches": self.matches, "mismatches": self.mismatches,
                "missing": self.missing, "rows_needing_a_person": self.needs_person}
         if self.why_missing:
             out["why_missing"] = dict(self.why_missing)
-            out["examples"] = list(self.examples.values())[:3]
+            # One example of each kind first, then the same kind in other files: each file may need its own fix.
+            kinds = [next(v for (k, _), v in self.examples.items() if k == kind) for kind in self.why_missing]
+            out["examples"] = (kinds + [v for v in self.examples.values() if v not in kinds])[:MAX_EXAMPLES]
         return out
 
-    def note(self, kind: str, why: str) -> None:
+    def note(self, kind: str, why: str, path: str = "") -> None:
         self.why_missing[kind] += 1
-        self.examples.setdefault(kind, why)
+        self.examples.setdefault((kind, path), why)
 
 
 def _table_of(claim: Claim) -> str:
@@ -347,6 +354,11 @@ def _line_name(line: str) -> str:
     return " ".join(words[:next((k for k, w in enumerate(words) if locate.NUMBER.fullmatch(w)), len(words))])
 
 
+def _closest(wanted: str, names: Any, n: int) -> list[str]:
+    """The names most like what was asked for, best first."""
+    return difflib.get_close_matches(wanted, sorted(set(map(str, names))), n=n, cutoff=0.0)
+
+
 def _resolve(files: dict[str, Parsed], index: locate.Index, path: str, pointer: str) -> str | None:
     """The index's own address for a pointer that selects records by name; None when not exactly one record matches."""
     return _explain(files, index, path, pointer)[0]
@@ -387,7 +399,7 @@ def _explain(files: dict[str, Parsed], index: locate.Index, path: str, pointer: 
             elif isinstance(here, list):
                 return fail("malformed", f"{where} is a list of {len(here)} items: use an index or [field=value], not {s!r}")
             else:
-                keys = sorted(map(str, here))[:12] if isinstance(here, dict) else []
+                keys = _closest(s, here, 12) if isinstance(here, dict) else []
                 return fail("none", f"no key {s!r} under {where}" + (f"; keys there include {keys}" if keys else ""))
         return "/" + "/".join(out), ("", "")
     shape = "[field=value]/column" if kind == "csv" else "[block=...][name=...]/column"
@@ -426,8 +438,13 @@ def _explain(files: dict[str, Parsed], index: locate.Index, path: str, pointer: 
     if len(lines) == 1:
         return f"line {next(iter(lines))}/{column}", ("", "")
     if not lines:
-        names = sorted({_line_name(parsed.lines[e.line - 1]).split()[-1] for e in printed if e.keys[-1] == column and _line_name(parsed.lines[e.line - 1])})
-        return fail("none", f"matched no line; names in this file include {names[:8]}")
+        asked = {f: _plain(v) for f, v in conditions}
+        blocks = sorted({k for e in printed if e.keys[-1] == column for k in e.keys[:-2]})
+        if "block" in asked and asked["block"] not in {_plain(b) for b in blocks}:
+            return fail("none", f"matched no line; no heading is {asked['block']!r}, the headings are {blocks[:8]}")
+        names = {_line_name(parsed.lines[e.line - 1]).split()[-1] for e in printed if e.keys[-1] == column and _line_name(parsed.lines[e.line - 1])
+                 and ("block" not in asked or asked["block"] in {_plain(k) for k in e.keys[:-2]})}
+        return fail("none", f"matched no line; the closest names there are {_closest(asked.get('name', ''), names, 8)}")
     return fail("several", f"matched {len(lines)} lines, under the headings {sorted(set(lines.values()))[:4]}; add [block=...]")
 
 
@@ -552,12 +569,12 @@ def _assess(p: dict[str, Any], unit: Unit, files: dict[str, Parsed], index: loca
         found, why = entries[(path, at)]
         if len(found) != 1:
             out.missing += 1
-            out.note(*why)
+            out.note(*why, path)
             continue
         if found[0].text == "nth" or not locate._usable_for(found[0], c.locator.path) or locate._describes_another(c, found[0]):
             out.missing += 1
             out.note("unusable", f"{path}#{at}: this record cannot answer the cell (a number by position in free text, "
-                                 "a document built from the report, or a spread beside a mean)")
+                                 "a document built from the report, or a spread beside a mean)", path)
             continue
         e = found[0]
         if holder.setdefault(id(e), c) is not c:
@@ -572,6 +589,8 @@ def _assess(p: dict[str, Any], unit: Unit, files: dict[str, Parsed], index: loca
             out.missing += 1
             wrong_keys.add(row)
             continue
+        fits = any(locate._rounds_to(e.value, *locate.scaled_target(c.value, c.places, sc)) for sc in locate.scale_options(c.context.get("scale", "1")))
+        out.read[c.id] = (e, fits)
         if not fit:
             needs_person.add(row)
             continue
@@ -589,7 +608,6 @@ def _assess(p: dict[str, Any], unit: Unit, files: dict[str, Parsed], index: loca
         wrong = locate.meaning_mismatch(_said(c, unit.heading), f"{PurePosixPath(path).stem} {at}")
         if wrong:
             return Assessment(False, f"含义对不上：{wrong[1]}")
-        fits = any(locate._rounds_to(e.value, *locate.scaled_target(c.value, c.places, sc)) for sc in locate.scale_options(c.context.get("scale", "1")))
         out.cells.append({"claim": c, "entry": e, "fits": fits})
     # A row named only by words other rows share is believed if several of its numbers agree and none disagrees.
     for row in sorted(weak):
@@ -666,19 +684,32 @@ def _settle(checker: Any, unit: Unit, p: dict[str, Any], verdict: Assessment) ->
 
 
 def _offer(checker: Any, unit: Unit, p: dict[str, Any], verdict: Assessment) -> None:
-    """A mapping the code cannot confirm alone: show it to a person, without changing the status."""
+    """A mapping the code cannot confirm alone: show it to a person, without changing the status. The person also needs
+    what the record says: a mapping onto the wrong block of a file otherwise looks exactly like the right one."""
+    template = f"{p.get('source', '')}{p.get('pointer', '')}"
+    offered = []
     for c in unit.claims:
         keys = _cell_keys(p, c)
-        if keys is None:
+        if keys is not None and (c.context["row"] in verdict.needs_person or c.context["column"] in verdict.needs_person):
+            offered.append((c, " ".join(_key_text(keys[k], template, k) for k in ("row", "cell") if keys[k])))
+    compared = [verdict.read[c.id][1] for c, _ in offered if c.id in verdict.read]
+    tally = f"这个提议交给人的 {len(offered)} 格里，{len(compared)} 格读到了记录，{sum(compared)} 格按报告精度一致"
+    for c, key in offered:
+        old = _open_finding(checker, c)
+        if old is None:
             continue
-        if c.context["row"] in verdict.needs_person or c.context["column"] in verdict.needs_person:
-            old = _open_finding(checker, c)
-            if old is not None:
-                template = f"{p.get('source', '')}{p.get('pointer', '')}"
-                key = " ".join(_key_text(keys[k], template, k) for k in ("row", "cell") if keys[k])
-                old.facts.append(f"模型提出候选：{p.get('source')}#{p.get('pointer')}，这一格对应 “{key}”；名称和键没有共同的词，也没有可核对的引文，代码不能确认")
-                old.action = "人工确认这个对应关系"
-                old.needs_review = True
+        e, fits = verdict.read.get(c.id, (None, False))
+        if e is None:
+            seen = "按这个地址没有读到可用的记录"
+        else:
+            seen = f"读到 {e.path}#{e.pointer} = {e.value:.6g}，和报告的 {c.value} 按报告精度{'一致' if fits else '不一致'}"
+            spread = locate.stored_spread_disagrees(e, c.context["std"], c.context.get("scale", "1")) if c.context.get("std") else None
+            if spread:
+                seen += f"；报告写 ± {c.context['std']}，同一记录的 {spread[0]} = {spread[1]:.6g}，不一致"
+        old.facts.append(f"模型提出候选：{p.get('source')}#{p.get('pointer')}，这一格对应 “{key}”；{seen}。{tally}。"
+                         "名称和键没有共同的词，也没有可核对的引文，代码不能确认；数值一致也不能证明对应关系")
+        old.action = "人工确认这个对应关系"
+        old.needs_review = True
 
 
 # ------------------------------------------------------------------ read-only tools
@@ -837,10 +868,14 @@ def _investigate_table(unit: Unit, files: dict[str, Parsed], tools: Tools, model
     messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": _brief(unit)}]
     entry: dict[str, Any] = {"table": unit.table, "turns": 0, "stop": "turn_limit", "proposals": []}
     log["tables"].append(entry)
-    for turn in range(limits.turns_per_table):
+    turns, turn, proposed_at = limits.turns_per_table, -1, -1
+    while (turn := turn + 1) < turns or _may_correct(entry, proposed_at, limits):
         if log["requests"] >= limits.requests:
             entry["stop"] = "budget"
             return "budget"
+        if turn == limits.turns_per_table:
+            entry["correction_turn"] = True
+            messages.append({"role": "user", "content": "Your last proposal had addresses that found no record. One last turn: call propose_mapping with the addresses fixed, or finish."})
         if turn == limits.turns_per_table - 2:
             messages.append({"role": "user", "content": "Two turns left for this table. Call propose_mapping if you found the record, otherwise call finish."})
         try:
@@ -862,15 +897,25 @@ def _investigate_table(unit: Unit, files: dict[str, Parsed], tools: Tools, model
             return "done"
         messages.append({"role": "assistant", "content": reply["content"], "tool_calls": [
             {"id": t["id"], "type": "function", "function": {"name": t["name"], "arguments": t["arguments"]}} for t in reply["tool_calls"]]})
-        finished = False
+        finished, proposals = False, len(entry["proposals"])
         for call in reply["tool_calls"]:
             result = _call(call, unit, files, tools, limits, entry, log)
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
             finished = finished or call["name"] == "finish"
+            if len(entry["proposals"]) > proposals:
+                proposals, proposed_at = len(entry["proposals"]), turn
         if finished:
             entry["stop"] = "finished"
             return "done"
     return "done"
+
+
+def _may_correct(entry: dict[str, Any], proposed_at: int, limits: Limits) -> bool:
+    """One turn past the limit, for a model that was told in its last two turns that its addresses found nothing."""
+    if not entry["proposals"] or entry.get("correction_turn") or proposed_at < limits.turns_per_table - 2 or len(entry["proposals"]) >= limits.proposals_per_table:
+        return False
+    last = entry["proposals"][-1]
+    return not last["accepted"] and bool(FIXABLE & set(last.get("why_missing", {})))
 
 
 def _call(call: dict[str, Any], unit: Unit, files: dict[str, Parsed], tools: Tools, limits: Limits, entry: dict[str, Any], log: dict[str, Any]) -> str:

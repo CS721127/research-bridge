@@ -4,10 +4,12 @@ record, and the rules of the gate still decide."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
-from researchbridge import agent
+from researchbridge import agent, locate
+from researchbridge.ingest import ingest
 from researchbridge.model import INSUFFICIENT
 
 from .fixtures import _w
@@ -238,7 +240,6 @@ VALUES = ("0.7900", "0.7910", "0.7925", "0.7933", "0.7930", "0.7940", "0.7955", 
 
 
 def told(verdict: agent.Assessment) -> str:
-    import json
     return json.dumps(verdict.summary(), ensure_ascii=False)
 
 
@@ -279,3 +280,57 @@ def test_the_explanation_never_carries_a_value(tmp_path: Path) -> None:
 def test_a_line_that_matches_nothing_shows_the_names_there(tmp_path: Path) -> None:
     verdict = assess(printed(tmp_path), {**PRINTED, "pointer": "/[block=scores_test][name=mles_{col:epoch:03}]/{column}"})
     assert verdict.why_missing == {"none": 4} and "contrastive__010" in told(verdict)
+
+
+def test_the_closest_name_is_shown_first_and_only_from_the_chosen_block(tmp_path: Path) -> None:
+    """A single underscore for a double one is what the sixth real run got wrong; the first eight names did not show it."""
+    root = printed(tmp_path)
+    text = "split_name scores_valid\n          auroc t_pm\n" + "".join(f"lgbm early__{i:03} 0.7{i:03} 0.003\n" for i in range(30))
+    (root / "epochs_contrastive.txt").write_text(text + (root / "epochs_contrastive.txt").read_text(encoding="utf-8"), encoding="utf-8")
+    verdict = assess(root, {**PRINTED, "pointer": "[block=scores_test][name={row}_{col:epoch:03}]/{column}"})
+    first = verdict.summary()["examples"][0]
+    assert "are ['contrastive__010'" in first and "early__" not in first
+
+
+def test_an_unknown_block_is_told_the_headings(tmp_path: Path) -> None:
+    verdict = assess(printed(tmp_path), {**PRINTED, "pointer": "[block=test][name={row}__{col:epoch:03}]/{column}"})
+    assert "no heading is 'test'" in told(verdict) and "scores_test" in told(verdict)
+
+
+def test_each_file_gets_its_own_example(tmp_path: Path) -> None:
+    verdict = assess(printed(tmp_path), {**PRINTED, "pointer": "[block=scores_test][name=x_{col:epoch:03}]/{column}"})
+    examples = verdict.summary()["examples"]
+    assert len(examples) == 2 and "epochs_contrastive.txt" in examples[0] and "epochs_softmax.txt" in examples[1]
+
+
+def test_the_closest_key_of_an_object_is_shown(tmp_path: Path) -> None:
+    runs = {f"aaa_{i:02}": {"list": [{"method": "x", "f1": 0.5}]} for i in range(20)} | {"home_M1": {"list": [{"method": "x", "f1": 0.8}]}}
+    _w(tmp_path / "s.json", {"runs": runs})
+    files = ingest(tmp_path)
+    index = locate.build_index(files)
+    _, (kind, why) = agent._explain(files, index, "s.json", "/runs/homeM1/list/[method=x]/f1")
+    assert kind == "none" and "include ['home_M1'" in why
+
+
+def test_a_person_is_told_what_the_candidate_record_says_and_the_model_is_not(tmp_path: Path) -> None:
+    """The wrong block and the right one used to look the same to the person asked to confirm."""
+    root = printed(tmp_path)
+    for old, new in (("contrastive", "orig5"), ("softmax", "run6")):
+        path = root / f"epochs_{new}.txt"
+        path.write_text((root / f"epochs_{old}.txt").read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+        (root / f"epochs_{old}.txt").unlink()
+    seen = {}
+    for block in ("scores_test", "scores_valid"):
+        files, claims, checker = setup(root)
+        mapping = {**PRINTED, "pointer": PRINTED["pointer"].replace("scores_test", block), "row_keys": {"contrastive": "orig5", "softmax": "run6"}}
+        before = {f.claim_id: f.status for f in checker.findings}
+        result = agent.apply_proposals(checker, claims, [{"table": table_id(claims), "proposal": mapping}])[0]
+        assert not result["accepted"] and result["rows_needing_a_person"] == ["contrastive", "softmax"]
+        assert {f.claim_id: f.status for f in checker.findings} == before
+        assert not any(v in json.dumps(result) for v in VALUES)
+        seen[block] = [x for f in checker.findings for x in f.facts if x.startswith("模型提出候选")]
+    assert len(seen["scores_test"]) == len(seen["scores_valid"]) == 4
+    assert all("按报告精度一致。" in x and "4 格按报告精度一致" in x for x in seen["scores_test"])
+    assert any("= 0.7925，和报告的 0.7925 按报告精度一致" in x for x in seen["scores_test"])
+    assert all("按报告精度不一致" in x and "0 格按报告精度一致" in x for x in seen["scores_valid"])
+    assert any("= 0.79，和报告的 0.7925 按报告精度不一致" in x for x in seen["scores_valid"])

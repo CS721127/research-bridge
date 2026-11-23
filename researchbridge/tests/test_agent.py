@@ -430,6 +430,50 @@ def test_the_model_is_told_when_turns_run_out(tmp_path: Path) -> None:
     assert "Two turns left" not in model.sent[3] and "Two turns left" in model.sent[4]
 
 
+BROKEN = {**MAPPING, "pointer": "/per_seed/41/{row}/[x=y]/{column}"}
+LOOK = [("list_files", {"contains": str(i)}) for i in range(20)]
+
+
+def test_a_late_address_mistake_gets_one_turn_to_be_fixed(tmp_path: Path) -> None:
+    files, claims, checker = setup(project(tmp_path))
+    model = Scripted([[x] for x in LOOK[:5]] + [[("propose_mapping", BROKEN)], [("propose_mapping", MAPPING)]])
+    account = agent.investigate(files, claims, checker, model)
+    table = account["tables"][0]
+    assert table["turns"] == 7 and table["correction_turn"] and [p["accepted"] for p in table["proposals"]] == [False, True]
+    assert "One last turn" in model.sent[6] and "One last turn" not in model.sent[5]
+
+
+def test_a_read_after_the_mistake_does_not_lose_the_turn(tmp_path: Path) -> None:
+    files, claims, checker = setup(project(tmp_path))
+    model = Scripted([[x] for x in LOOK[:4]] + [[("propose_mapping", BROKEN)], [LOOK[5]], [("propose_mapping", MAPPING)]])
+    assert agent.investigate(files, claims, checker, model)["tables"][0]["proposals"][-1]["accepted"]
+
+
+def test_there_is_only_one_extra_turn(tmp_path: Path) -> None:
+    files, claims, checker = setup(project(tmp_path))
+    model = Scripted([[x] for x in LOOK[:5]] + [[("propose_mapping", BROKEN)]] * 10)
+    assert agent.investigate(files, claims, checker, model)["tables"][0]["turns"] == 7
+
+
+def test_no_extra_turn_without_a_late_fixable_mistake(tmp_path: Path) -> None:
+    """Numbers that disagree are not an address mistake: another turn would invite fitting."""
+    disagrees = {**MAPPING, "pointer": "/per_seed/43/{row}/{column}"}
+    for n, plan in enumerate(([[x] for x in LOOK], [[("propose_mapping", BROKEN)]] + [[x] for x in LOOK],
+                              [[x] for x in LOOK[:5]] + [[("propose_mapping", disagrees)]] * 9)):
+        files, claims, checker = setup(project(tmp_path))
+        assert agent.investigate(files, claims, checker, Scripted(plan))["tables"][0]["turns"] == 6, n
+
+
+def test_the_extra_turn_stays_inside_the_budgets(tmp_path: Path) -> None:
+    files, claims, checker = setup(project(tmp_path))
+    late = [[x] for x in LOOK[:5]] + [[("propose_mapping", BROKEN)]] * 5
+    account = agent.investigate(files, claims, checker, Scripted(late), agent.Limits(requests=6))
+    assert account["requests"] == 6 and account["stop"] == "budget"
+    account = agent.investigate(files, claims, checker, Scripted(late), agent.Limits(proposals_per_table=1))
+    assert account["tables"][0]["turns"] == 6
+    assert agent.investigate(files, claims, checker, Scripted(list(late)), agent.Limits(turns_per_table=1))["tables"][0]["turns"] == 1
+
+
 def test_a_model_failure_leaves_the_rules_result(tmp_path: Path) -> None:
     files, claims, checker = setup(project(tmp_path))
     before = statuses(claims, checker)
