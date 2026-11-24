@@ -1092,3 +1092,46 @@ def test_the_fast_word_check_agrees_with_the_word_by_word_one() -> None:
         labels = frozenset(rng.sample(pool, rng.randint(0, 6)))
         t = rng.choice(pool + ["b", "9", "alphz", "macrx"])
         assert locate.names_word(t, labels) == any(locate._token_matches(t, u) for u in labels), (t, labels)
+
+
+def cell_values(root: Path, cell: str) -> list[str]:
+    _w(root / "report.md", table(["Run", "Rows"], [["alpha", cell], ["beta", "0.5"]]))
+    claims, _ = extract(ingest(root), ["report.md"])
+    return [str(c.value) for c in claims if c.kind == "table_value" and c.context["row"] == "alpha"]
+
+
+def test_a_thousands_comma_does_not_split_a_number_in_a_cell_of_several(tmp_path: Path) -> None:
+    for cell, values in (("10,717 / 1,531 / 3,063", ["10717", "1531", "3063"]), ("0 / 65,798", ["0", "65798"]),
+                         ("**2,280 (78.6%)**", ["2280", "78.6"]), ("2,902 (wall-time limit)", ["2902"]),
+                         ("1,234,567 / 8", ["1234567", "8"]), ("1,234.5 / 8", ["1234.5", "8"]), ("10,717, 1,531", ["10717", "1531"]), ("10,717", ["10717"])):
+        assert cell_values(tmp_path, cell) == values, cell
+
+
+def test_a_comma_that_separates_still_does(tmp_path: Path) -> None:
+    for cell, values in (("0.91, 0.82", ["0.91", "0.82"]), (".7696，错3", ["0.7696", "3"]),
+                         ("512,256,64 / 8", ["512", "256", "64", "8"]), ("1234,567 / 8", ["1234", "567", "8"]), ("0,843 / 2", ["0", "843", "2"])):
+        assert cell_values(tmp_path, cell) == values, cell
+
+
+def test_a_count_with_a_unit_is_listed_as_not_checked(tmp_path: Path) -> None:
+    """2,000次 used to become the two numbers 2 and 0, and the seed list 0,1,2 the number 12."""
+    _w(tmp_path / "report.md", table(["Run", "Samples", "Seeds", "F1"], [["alpha", "2,000次 bootstrap", "0,1,2", "0.4"], ["beta", "3", "97,3,2", "0.5"]]))
+    claims, unextracted = extract(ingest(tmp_path), ["report.md"])
+    assert [str(c.value) for c in claims if c.kind == "table_value"] == ["0.4", "3", "0.5"]
+    assert {"2,000次 bootstrap", "0,1,2", "97,3,2"} <= {u.text for u in unextracted}
+
+
+def test_a_list_beside_the_row_name_does_not_join_it(tmp_path: Path) -> None:
+    _w(tmp_path / "report.md", table(["Run", "Seeds", "F1"], [["alpha", "0,1,2", "0.4"], ["beta", "0,1,2", "0.5"]]))
+    claims, unextracted = extract(ingest(tmp_path), ["report.md"])
+    assert [(c.context["row"], str(c.value)) for c in claims if c.kind == "table_value"] == [("alpha", "0.4"), ("beta", "0.5")]
+    assert [u.text for u in unextracted] == ["0,1,2", "0,1,2"]
+
+
+def test_row_counts_written_with_commas_are_verified_against_the_records(tmp_path: Path) -> None:
+    counts = {"alpha": (10717, 1531, 3063), "beta": (11907, 1705, 3390), "gamma": (12530, 2806, 4676)}
+    _w(tmp_path / "rows.json", {k: dict(zip(("train", "val", "test"), v)) for k, v in counts.items()})
+    _w(tmp_path / "report.md", table(["Corpus", "train / val / test"], [[k, " / ".join(f"{n:,}" for n in v)] for k, v in counts.items()]))
+    claims, checker = check(tmp_path)
+    by_id = {f.claim_id: f.status for f in checker.findings}
+    assert len(claims) == 9 and {by_id[c.id] for c in claims} == {VERIFIED}

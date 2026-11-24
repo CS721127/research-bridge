@@ -156,7 +156,7 @@ class Extractor:
             labels.append(_strip_markup(cells[0]))
         for k, cell in enumerate(cells[len(labels):]):
             # The first cell names the row unless it is plainly a number: "256 scenarios x 6" is a name, not a value.
-            if _first_number(cell) is not None or (k + len(labels) > 0 and _compound(cell)):
+            if _first_number(cell) is not None or (k + len(labels) > 0 and _is_numeric_cell(cell)):
                 break
             labels.append(_strip_markup(cell))
         row = " ".join(l for l in labels if l).strip()
@@ -352,13 +352,23 @@ CELL_NUMBER = re.compile(r"(?<![A-Za-z0-9_.])(?:\d+(?:\.\d+)?|\.\d+)%?(?![A-Za-z
 # Where a second number can follow the first: 97/3/2, 18（11）, 42/42 = 100%, .7696，错3, 17对 / 0错. Anything else after a
 # number (16GB, 230 L1, 2026-11-01, 256情境) is a name or a date, not a list of values.
 COMPOUND_START = re.compile(r"^[-−+]?(?:\d+(?:\.\d+)?|\.\d+)%?\s*(?:/|（|\(|，|,|=|；|;|对|错|拒)")
+# Seeds 0,1,2 or layers 512,256,64: a setting written as a list, not measurements. It is listed as not checked.
+INTEGER_LIST = re.compile(r"\d+(?:,\d+)+")
+# 10,717 is one number, alone or beside others (10,717 / 1,531). Groups of exactly three after one to three digits, and no list
+# of any other shape around them: 97,3,2 and 0,843 and 512,256,64 stay as they are.
+THOUSANDS = re.compile(r"(?<![A-Za-z0-9_.,])[1-9]\d{0,2}(?:,\d{3})+(?!\d|,\d)")
 MAX_CELL_NUMBERS = 9  # beyond this the cell is prose
+
+
+def _join_thousands(text: str) -> str:
+    return THOUSANDS.sub(lambda m: m[0].replace(",", ""), text)
 
 
 def _compound(cell: str) -> list[tuple[Decimal, int, bool]] | None:
     """The numbers of a cell that holds several, or a number with a note. None for anything else."""
-    text = _strip_markup(cell)
-    if _first_number(cell) is not None or not COMPOUND_START.match(text) or re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}|\d{4}/\d{1,2}/\d{1,2}", text):
+    text = _join_thousands(_strip_markup(cell))
+    if _first_number(cell) is not None or not COMPOUND_START.match(text) or INTEGER_LIST.fullmatch(text) \
+            or re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}|\d{4}/\d{1,2}/\d{1,2}", text):
         return None
     out = []
     for m in CELL_NUMBER.finditer(text.replace("−", "")):
@@ -371,7 +381,8 @@ def _compound(cell: str) -> list[tuple[Decimal, int, bool]] | None:
 
 
 def _is_numeric_cell(cell: str) -> bool:
-    return _first_number(cell) is not None or _compound(cell) is not None
+    # A list of integers is not checked, but it is not part of the row's name either.
+    return _first_number(cell) is not None or _compound(cell) is not None or bool(INTEGER_LIST.fullmatch(_strip_markup(cell)))
 
 
 def _row_scope(header: str) -> str:
@@ -382,7 +393,7 @@ def _row_scope(header: str) -> str:
 
 def _first_number(cell: str) -> tuple[Decimal, int] | None:
     m = re.match(r"^\s*([-−+]?(?:\d+(?:\.\d+)?|\.\d+))\s*%?\s*(?:±\s*\d+(?:\.\d+)?\s*%?)?(?:\s*\[.*\])?\s*$",
-                 _strip_markup(cell).replace(",", ""))
+                 _join_thousands(_strip_markup(cell)))
     if not m:
         return None
     return parse_number(m[1].replace("−", "-"))
