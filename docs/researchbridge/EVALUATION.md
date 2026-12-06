@@ -19,7 +19,7 @@ services/api/.venv/bin/python -m researchbridge.evaluate
 | synthetic/dev | 113 | 25 个手写场景，部分有意超出规则能力 | `researchbridge/evals/synthetic.py`（入库） |
 | real/dev | 2,159 | 七个真实项目的表格 2,103 格，加 56 个内存植入错误 | `var/researchbridge/labels/`（不入库） |
 
-**留出集：** `WebLogin_Anomaly_Detection` 的 59 格在 0.7.9 上评过一次（冻结副本在 `var/researchbridge/heldout7/`，结果见下面“第七次留出测量”）。还没有据此修改规则，修改之后就转为 dev。`beyond-click-sim` 的 313 格在 0.7.3 上评过一次（冻结副本在 `var/researchbridge/heldout6/`，结果见下面“第六次留出测量”），0.7.4 据此修改了规则，现在算 dev。VulnerabilityDetectors-Paper 的 196 格在 0.6.0 上评过一次（冻结副本在 `var/researchbridge/heldout5/`），0.6.1 据此修改了规则，现在算 dev。ptls-experiments 的 527 格在 0.5.0 上评过一次（冻结副本在 `var/researchbridge/heldout4/`），0.6.0 据此修改了规则，也算 dev。project B 的 340 格同样在 0.5.0 时变成 dev。`Byzantine_Federated` 试过，它是学习资料，没有运行记录，不能用（见开发日志 2026-11-05）。下一次样本外测量从公开仓库里找，克隆前要用户确认。
+**留出集：** 目前没有。`WebLogin_Anomaly_Detection` 的 59 格在 0.7.9 上评过一次（冻结副本在 `var/researchbridge/heldout7/`，结果见下面“第七次留出测量”），0.7.10 据此修改了规则，现在算 dev。`beyond-click-sim` 的 313 格在 0.7.3 上评过一次（冻结副本在 `var/researchbridge/heldout6/`，结果见下面“第六次留出测量”），0.7.4 据此修改了规则，现在算 dev。VulnerabilityDetectors-Paper 的 196 格在 0.6.0 上评过一次（冻结副本在 `var/researchbridge/heldout5/`），0.6.1 据此修改了规则，现在算 dev。ptls-experiments 的 527 格在 0.5.0 上评过一次（冻结副本在 `var/researchbridge/heldout4/`），0.6.0 据此修改了规则，也算 dev。project B 的 340 格同样在 0.5.0 时变成 dev。`Byzantine_Federated` 试过，它是学习资料，没有运行记录，不能用（见开发日志 2026-11-05）。下一次样本外测量从公开仓库里找，克隆前要用户确认。
 
 真实标注引用私有研究结果，留在 git 之外，因此**不在版本控制的保护下**。`_build_labels.py` 和 `_build_unseen.py` 与标注放在同一目录，可重新生成。
 
@@ -85,6 +85,31 @@ services/api/.venv/bin/python -m researchbridge.evaluate
 
 修了第二个确认项问题：模型在打印的表格里把行号写错一位时（`baseline` 写成第 27 行，那一行其实是 `cpc_embeddings`），原来会把这个候选交给人确认。现在，如果记录的名字明确是表里另一行，或者文件里有这一行自己的那一行，就算键写错了：这一格不算证据，也不交给人；同一提议里其他行要有 6 个不同数值相符才接受，和名字只是弱相符时一样，不会因为跳过错行而让接受变容易。用保存的提议重算四轮，状态一格没变，ptls 第四轮的确认项从 25 降到 20。
 
+## 0.7.10：均值只用这一行自己的记录（开发集）
+
+修第七次留出测量的错报冲突。WebLogin 因此转为 dev，下面的数字是样本内分数。
+
+**原因。** 报告没有存均值时，规则把同一位置、不同种子的记录归成一组，算均值和标准差。组里的记录由“和行名共有几个词”挑选：`Plain MLP` 和 `MLP`、`MLP-TwoStage`、`MVT-MLP` 都只共有 `MLP` 一个词，所以打平。在 JSON 里模型名是路径的一部分，三者本来就分在不同的组；但日志按种子打印 pandas 表，模型名只是一列，三个模型的 15 条记录落在同一组里一起平均了。
+
+**改法。** 同一个文件里出现不同名字的记录时（种子编号这类数字不算区别），只保留不带行名以外词的那个名字：`MLP` 没有多出的词，`MLP-TwoStage` 多了 `TwoStage`，`MVT-MLP` 多了 `MVT`。如果没有这样的名字，或者有不止一个，就不组成这一组，这一格不会因此判冲突。
+
+| WebLogin（59 格，现在是 dev） | 0.7.9 | 0.7.10 |
+|---|---:|---:|
+| 已验证 recall | 8/31 | **13/31** |
+| 错报冲突 | 1 | **0** |
+| 错误肯定 | 0 | 0 |
+| 冲突 recall | 0/7 | 0/7 |
+| 状态正确率 | 27.1% | 35.6% |
+
+新增的 5 格（CIC 主表的 `MVT-MLP`、`MLP-TwoStage`、`Plain MLP`、`LogReg`，以及消融表的 `Plain MLP`）逐条核对过：引用的都是该模型自己在 5 个种子块里的那一行，均值和样本标准差都和报告一致。CIC 主表多出这 4 格，是因为以前混在一起的组让这一列凑不齐多数，现在 7 行里 4 行对得上，列的汇总关系就成立了。`XGBoost`、`Random Forest`、`LightGBM` 3 格仍是证据不足：日志里叫 `XGB`、`RF`、`LGBM`，这次没有处理别名。
+
+**回归：**
+
+- 新旧代码在全部 36 个带标注项目（合成场景、植入错误和 9 个真实项目）上逐条比较，只有 WebLogin 的这 5 条变了。
+- 变异测试：Vuln 结果完全相同。WebLogin 基线已验证从 16 条增加到 21 条，注入错误从 94 个增加到 121 个，逃逸仍是 0。
+- 新加 3 个测试（打印日志里的三个名字、错的均值仍判冲突、两个名字一样匹配时不判冲突）。其中两个在旧代码上失败，失败方式就是这次的错报。
+- 测试 236 + 42 通过。没有调用模型，没有改标注。
+
 ## 第七次留出测量（0.7.9，提交 c5733a9，只用规则）
 
 项目 `CanYouImag/WebLogin_Anomaly_Detection`（`bf62ac2`，MIT），网络入侵检测，提交了运行日志、逐种子 CSV 和逐类 CSV。核对 `RESULTS.md`、`README.md`、`paper/main.tex` 三份报告里所有带数字的表格单元格（第一列除外），一共 59 格，不抽样。范围、标注规则和代码版本在任何工具输出之前写进了 `var/researchbridge/heldout7/PREREGISTERED.md`；格子清单 `cells.json` 先于标注生成；标注冻结时记了哈希。规则只跑一次。这个仓库没有批准发给模型，所以没有模型运行。
@@ -138,7 +163,7 @@ services/api/.venv/bin/python -m researchbridge.evaluate
 - **有 1 条错报冲突，不提示人工确认，而且 0.7.4 修过的同类问题仍然存在。** 0.7.4 修的是“选到另一行的记录”，这次是“把几行的记录混在一起算均值”。这一条比 recall 低更要紧。
 - **已验证 recall 25.8%**，比第六次（2.0%）高，但这个项目的表很小，主要是名字和汇总表格式的问题，不能说明规则整体变好了。
 - **冲突 recall 0/7。** 真正值得读者知道的问题（论文的数据集统计和实际运行不符）一个都没有发现，因为它们要么需要推算，要么列的对应关系推断不出来。
-- 测量时这个仓库是留出集。如果根据它修改规则，它就转为 dev。
+- 测量时这个仓库是留出集。0.7.10 据此修了错报冲突，它现在是 dev（见上一节）。
 
 ## 0.7.9：千分位逗号（离线，开发集）
 

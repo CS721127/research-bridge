@@ -746,7 +746,28 @@ def _aggregate_groups(idx: Index, c: Any, seen: dict | None = None) -> dict[tupl
     groups: dict[tuple[str, str], list[Entry]] = {}
     for e in label_hits(ctoks, [e for e in pool.values() if _usable_for(e, c.locator.path)]):
         groups.setdefault((re.sub(r"\d+", "#", e.path), template(e, ctoks)), []).append(e)
+    groups = {k: _one_row_name(v, ctoks) for k, v in groups.items()}
     return {k: v for k, v in groups.items() if len(v) >= 2}
+
+
+def _one_row_name(es: list[Entry], ctoks: set[str]) -> list[Entry]:
+    """A group must hold one row's records. "Plain MLP" names MLP, MLP-TwoStage and MVT-MLP equally (one word each),
+    and one log prints all three in every seed's block: averaging them mixes three rows. When one file holds records
+    under different names, keep the name that adds no word the row lacks; with none, or several, there is no group.
+    Digits are wildcarded as in the group key, so seed42 and seed123 are one name."""
+    def norm(u: str) -> str:
+        return re.sub(r"\d+", "#", u)
+
+    common = set.intersection(*({norm(u) for u in e.labels} for e in es)) if es else set()
+    own = {id(e): frozenset(u for u in e.labels if norm(u) not in common) for e in es}
+    name = {id(e): frozenset(norm(u) for u in own[id(e)]) for e in es}
+    by_file: dict[str, set[frozenset[str]]] = {}
+    for e in es:
+        by_file.setdefault(e.path, set()).add(name[id(e)])
+    if all(len(names) == 1 for names in by_file.values()):
+        return es
+    kept = [e for e in es if all(any(_token_matches(t, u) for t in ctoks) for u in own[id(e)])]
+    return kept if len({name[id(e)] for e in kept}) == 1 else []
 
 
 def infer_aggregate_columns(claims: list[Any], idx: Index, maps: dict[tuple[str, int], dict[str, Any]]) -> dict[tuple[str, int], dict[str, Any]]:

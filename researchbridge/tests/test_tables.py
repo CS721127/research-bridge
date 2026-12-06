@@ -357,6 +357,49 @@ def test_right_mean_with_a_wrong_spread_is_a_conflict(tmp_path: Path) -> None:
     assert status_of(ch, "beta", "F1") == CONFLICTING
 
 
+def printed_log(path: Path, blocks: list[dict[str, float]]) -> None:
+    """A run log that prints one pandas table per seed, model names right-aligned in the first column."""
+    lines = ["=" * 60, "Dataset: demo", "=" * 60, "  samples=1000, features=10, classes=2"]
+    for block in blocks:
+        lines.append(f"{'model':>12}  {'time':>8}  {'f1_macro':>8}")
+        lines += [f"{name:>12}  {12.5:>8.4f}  {v:>8.6f}" for name, v in block.items()]
+    _w(path, "\n".join(lines) + "\n")
+
+
+def mixed_names_project(tmp_path: Path, plain: str = "0.70 ± 0.01") -> Path:
+    """Each seed's block lists MLP, MLP-TwoStage and MVT-MLP; the report calls the first one "Plain MLP"."""
+    printed_log(tmp_path / "results" / "run.log", [{"MLP": a, "MLP-TwoStage": b, "MVT-MLP": c} for a, b, c in
+                                                   ((0.70, 0.75, 0.80), (0.71, 0.76, 0.82), (0.69, 0.74, 0.78))])
+    _w(tmp_path / "report.md", table(["模型", "F1 (mean ± std)"],
+                                     [["MLP-TwoStage", "0.75 ± 0.01"], ["MVT-MLP", "0.80 ± 0.02"], ["Plain MLP", plain]]))
+    return tmp_path
+
+
+def test_a_mean_uses_only_its_own_rows_records(tmp_path: Path) -> None:
+    """"Plain MLP" names MLP, MLP-TwoStage and MVT-MLP by one word each. Averaging all nine records gave 0.75, a false
+    conflict (WebLogin_Anomaly_Detection). Only MLP adds no word the row lacks."""
+    _, ch = check(mixed_names_project(tmp_path))
+    assert status_of(ch, "Plain MLP", "F1 (mean ± std)") == VERIFIED
+    f = next(f for f in ch.findings if "“Plain MLP”" in f.facts[0])
+    assert "3 条记录的均值" in f.facts[2]
+
+
+def test_a_wrong_mean_with_mixed_names_is_still_a_conflict(tmp_path: Path) -> None:
+    _, ch = check(mixed_names_project(tmp_path, plain="0.73 ± 0.01"))
+    assert status_of(ch, "Plain MLP", "F1 (mean ± std)") == CONFLICTING
+
+
+def test_a_row_that_names_several_records_equally_has_no_mean(tmp_path: Path) -> None:
+    """"Net" fits Net-A and Net-B equally and both add a word: which one is meant is unknown, so no conflict."""
+    printed_log(tmp_path / "results" / "run.log", [{"Net-A": a, "Net-B": b, "Tree": c} for a, b, c in
+                                                   ((0.60, 0.70, 0.80), (0.62, 0.72, 0.82), (0.64, 0.74, 0.84))])
+    _w(tmp_path / "report.md", table(["模型", "F1 (mean ± std)"],
+                                     [["Net-A", "0.62 ± 0.02"], ["Tree", "0.82 ± 0.02"], ["Net", "0.99 ± 0.02"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "Net-A", "F1 (mean ± std)") == VERIFIED
+    assert status_of(ch, "Net", "F1 (mean ± std)") != CONFLICTING
+
+
 def test_mean_is_not_tried_unless_the_report_says_it_is_one(tmp_path: Path) -> None:
     """Without ± or "mean", a value that happens to equal the average of some records is not evidence."""
     for seed, v in {1: 0.80, 2: 0.84}.items():
