@@ -400,6 +400,40 @@ def test_a_row_that_names_several_records_equally_has_no_mean(tmp_path: Path) ->
     assert status_of(ch, "Net", "F1 (mean ± std)") != CONFLICTING
 
 
+def summary_log(path: Path, rows: dict[str, tuple[float, float]]) -> None:
+    """The summary pandas prints with its default index: a position, the dataset, the model, mean and std."""
+    lines = ["Full results: results/summary.csv", "=" * 60, f"{'dataset':>9} {'model':>8} {'mean':>7} {'std':>7}"]
+    lines += [f"{i:<2} {'demo':>6} {name:>8} {m:>7.4f} {s:>7.4f}" for i, (name, (m, s)) in enumerate(rows.items())]
+    _w(path, "\n".join(lines) + "\n")
+
+
+def test_a_pandas_index_is_not_part_of_the_row_name(tmp_path: Path) -> None:
+    """"0  demo  alpha  0.8013  0.0210": the 0 is the row's position. Read as a name it hid every row (WebLogin)."""
+    summary_log(tmp_path / "run.log", {"alpha": (0.8013, 0.0210), "beta": (0.7244, 0.0102), "gamma": (0.6512, 0.0331)})
+    _w(tmp_path / "report.md", table(["模型", "F1 (mean ± std)"],
+                                     [["alpha", "0.8013 ± 0.0210"], ["beta", "0.7244 ± 0.0102"], ["gamma", "0.6512 ± 0.0399"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "alpha", "F1 (mean ± std)") == VERIFIED
+    assert status_of(ch, "gamma", "F1 (mean ± std)") == CONFLICTING  # right mean, wrong spread
+
+
+def test_a_numbered_row_that_fills_the_columns_keeps_its_number() -> None:
+    """Only a line with one word more than the columns has an index in front of it."""
+    assert locate._aligned_row("3  0.51  0.62", ["epoch", "loss", "acc"], False) is None
+    assert locate._aligned_row("0  demo  alpha  0.80  0.02", ["dataset", "model", "mean", "std"], False) == \
+        (["demo", "alpha"], {"mean": 0.80, "std": 0.02})
+
+
+def test_common_model_abbreviations_name_the_same_row(tmp_path: Path) -> None:
+    """Reports write XGBoost, Random Forest and LightGBM; code writes XGB, RF and LGBM."""
+    _w(tmp_path / "r.json", {"models": {"XGB": {"f1": 0.912}, "RF": {"f1": 0.874}, "LGBM": {"f1": 0.903}, "LogReg": {"f1": 0.801}}})
+    _w(tmp_path / "report.md", table(["模型", "F1"], [["XGBoost", "0.912"], ["Random Forest", "0.874"], ["LightGBM", "0.903"],
+                                                      ["Logistic Regression", "0.801"]]))
+    _, ch = check(tmp_path)
+    assert {f.status for f in ch.findings if f.check == "table_value"} == {VERIFIED}
+    assert locate.tokens("LR") == ["lr"]  # a learning rate as often as a model
+
+
 def test_mean_is_not_tried_unless_the_report_says_it_is_one(tmp_path: Path) -> None:
     """Without ± or "mean", a value that happens to equal the average of some records is not evidence."""
     for seed, v in {1: 0.80, 2: 0.84}.items():

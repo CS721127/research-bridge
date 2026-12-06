@@ -40,9 +40,20 @@ LABEL_KEYS = {"method", "name", "model", "backbone", "id", "label", "variant", "
 BUCKET = 10_000
 
 
+# Model names that reports and code commonly shorten: the short form stands for the words of the long one, so
+# "Random Forest" and "RF", "XGBoost" and "XGB" name the same row. Small on purpose: only names that mean one thing
+# in a results table ("lr" is a learning rate as often as a logistic regression, so it is not here).
+ABBREVIATIONS = {"xgb": ("xgboost",), "lgbm": ("lightgbm",), "lgb": ("lightgbm",), "rf": ("random", "forest"),
+                 "logreg": ("logistic", "regression")}
+
+
 def tokens(text: str) -> list[str]:
     # No camelCase splitting: names like StyTr2 and AdaIN must stay one word to match "stytr2" and "adain".
-    return [t for t in re.split(r"[^0-9a-zA-Z一-鿿]+", str(text).lower()) if t]
+    out = []
+    for t in re.split(r"[^0-9a-zA-Z一-鿿]+", str(text).lower()):
+        if t:
+            out.extend(ABBREVIATIONS.get(t, (t,)))
+    return out
 
 
 @dataclass
@@ -156,6 +167,11 @@ def _aligned_row(line: str, columns: list[str], indexed: bool) -> tuple[list[str
     With index names on their own line, pandas may leave trailing columns out of a row. Without them, the row must fill
     the columns, whose first may be the row's name: model acc f1 / alpha 0.9 0.8."""
     words = re.findall(r"\[[^\]]*\]|\S+", line)
+    # pandas' default index: "0  cicids2017  LGBM  0.1972  0.0715" under "dataset model mean std". The first word is
+    # the row's position, not its name, and the line has one word more than there are columns.
+    if not indexed and len(words) == len(columns) + 1 and words[0].isdigit() and line[:1].isdigit() \
+            and not NUMBER.fullmatch(words[1]):
+        words = words[1:]
     start = next((k for k, w in enumerate(words) if NUMBER.fullmatch(w)), 0)
     if not start:
         return None
