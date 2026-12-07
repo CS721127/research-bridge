@@ -18,8 +18,9 @@ services/api/.venv/bin/python -m researchbridge.evaluate
 |---|---:|---|---|
 | synthetic/dev | 113 | 25 个手写场景，部分有意超出规则能力 | `researchbridge/evals/synthetic.py`（入库） |
 | real/dev | 2,159 | 七个真实项目的表格 2,103 格，加 56 个内存植入错误 | `var/researchbridge/labels/`（不入库） |
+| real/heldout | 151 | mini-jepa `docs/experiments.md` 的全部表格数字格 | `var/researchbridge/labels/`（不入库） |
 
-**留出集：** 目前没有。`WebLogin_Anomaly_Detection` 的 59 格在 0.7.9 上评过一次（冻结副本在 `var/researchbridge/heldout7/`，结果见下面“第七次留出测量”），0.7.10 据此修改了规则，现在算 dev。`beyond-click-sim` 的 313 格在 0.7.3 上评过一次（冻结副本在 `var/researchbridge/heldout6/`，结果见下面“第六次留出测量”），0.7.4 据此修改了规则，现在算 dev。VulnerabilityDetectors-Paper 的 196 格在 0.6.0 上评过一次（冻结副本在 `var/researchbridge/heldout5/`），0.6.1 据此修改了规则，现在算 dev。ptls-experiments 的 527 格在 0.5.0 上评过一次（冻结副本在 `var/researchbridge/heldout4/`），0.6.0 据此修改了规则，也算 dev。project B 的 340 格同样在 0.5.0 时变成 dev。`Byzantine_Federated` 试过，它是学习资料，没有运行记录，不能用（见开发日志 2026-11-05）。下一次样本外测量从公开仓库里找，克隆前要用户确认。
+**留出集：** `mini-jepa` 的 151 格（`docs/experiments.md`），在 0.7.11 上评过一次（冻结副本在 `var/researchbridge/heldout8/`，结果见下面“第八次留出测量”）。还没有规则因为它改动；一旦改动，它就转为 dev。`WebLogin_Anomaly_Detection` 的 59 格在 0.7.9 上评过一次（冻结副本在 `var/researchbridge/heldout7/`，结果见下面“第七次留出测量”），0.7.10 据此修改了规则，现在算 dev。`beyond-click-sim` 的 313 格在 0.7.3 上评过一次（冻结副本在 `var/researchbridge/heldout6/`，结果见下面“第六次留出测量”），0.7.4 据此修改了规则，现在算 dev。VulnerabilityDetectors-Paper 的 196 格在 0.6.0 上评过一次（冻结副本在 `var/researchbridge/heldout5/`），0.6.1 据此修改了规则，现在算 dev。ptls-experiments 的 527 格在 0.5.0 上评过一次（冻结副本在 `var/researchbridge/heldout4/`），0.6.0 据此修改了规则，也算 dev。project B 的 340 格同样在 0.5.0 时变成 dev。`Byzantine_Federated` 试过，它是学习资料，没有运行记录，不能用（见开发日志 2026-11-05）。下一次样本外测量从公开仓库里找，克隆前要用户确认。
 
 真实标注引用私有研究结果，留在 git 之外，因此**不在版本控制的保护下**。`_build_labels.py` 和 `_build_unseen.py` 与标注放在同一目录，可重新生成。
 
@@ -84,6 +85,55 @@ services/api/.venv/bin/python -m researchbridge.evaluate
 - **接口仍然慢。** 每次请求中位数 97 秒，最长 198 秒。两个仓库各跑了 73 和 78 分钟。
 
 修了第二个确认项问题：模型在打印的表格里把行号写错一位时（`baseline` 写成第 27 行，那一行其实是 `cpc_embeddings`），原来会把这个候选交给人确认。现在，如果记录的名字明确是表里另一行，或者文件里有这一行自己的那一行，就算键写错了：这一格不算证据，也不交给人；同一提议里其他行要有 6 个不同数值相符才接受，和名字只是弱相符时一样，不会因为跳过错行而让接受变容易。用保存的提议重算四轮，状态一格没变，ptls 第四轮的确认项从 25 降到 20。
+
+## 第八次留出测量（0.7.11，提交 688378b，只用规则）
+
+项目 `bharqav/mini-jepa`（`f821b50`，MIT），在 Qwen3-0.6B 上做 JEPA 式预训练和冻结表示评测。仓库只提交了汇总结果（`results/` 下的 JSON 和 CSV），逐次运行的日志不入库。只核对 `docs/experiments.md` 一份报告，范围是所有 Markdown 表格里带数字的单元格（第一列除外），一共 151 格，不抽样。范围、标注规则和代码版本在任何工具输出之前写进了 `var/researchbridge/heldout8/PREREGISTERED.md`。标注前补了一条修正：不带小数打印的连续量，四舍五入后相等就算一致；只出现在配置里的设置算证据不足。格子清单 `cells.json` 先于标注生成，标注冻结时记了哈希。规则只跑一次。这个仓库没有批准发给模型，所以没有模型运行。
+
+| 指标（151 格） | 只用规则 |
+|---|---:|
+| 标注 | 可核实 146，证据不足 5，冲突 0 |
+| 状态正确率 | 28.5%（43/151） |
+| 已验证 recall | **26.7%**（39/146） |
+| 错误肯定 | 0/5（95% 上界 43.4%，样本太小，说明不了多少） |
+| 冲突 recall | 测不了（没有真实冲突） |
+| 错报冲突 | 0 |
+| 已验证的引用 | 39/39 自动核对正确，逐条手工核对也都对 |
+| 主张抽取召回 | 86.1%（没抽到的 21 格全部列在“未抽取”里） |
+| 需要人工确认 | 2 条（F106、F110，见下） |
+
+| 场景 | 格 | 标注 | 工具 |
+|---|---:|---|---|
+| 主结果：三个种子的均值 ± 标准差 | 20 | 可核实 | 10 已验证，8 证据不足，2 没抽到 |
+| 主结果：多数类、next-token、零样本基线 | 6 | 可核实 | 全部证据不足 |
+| 第 7 集：预训练和冻结骨干探针 | 36 | 可核实 | 24 已验证，12 证据不足 |
+| 第 8 集：任务 × 表示 | 49 | 可核实 | 5 已验证（全是 R@1），44 证据不足 |
+| 第 10 集：锚定和只训顶层 | 16 / 4 | 可核实 / 证据不足（设置只在配置里） | 全部证据不足 / 3 证据不足，1 没抽到 |
+| GPU / CPU 效率 | 11 / 9 | 可核实 19，证据不足 1 | 18 没抽到，2 证据不足 |
+
+### 没抽到的 21 格
+
+都是带单位或特殊写法的数：`12.98 s`、`28.0 ms / 41.0 ms`、`35.7 questions/s`、`1,348.9 MB`，以及科学计数法 `2.4e-6`、`9.0e-8`，另有一格设置 `last 2`。它们都在报告的“未抽取”列表里，读者看得到哪些格没有检查。
+
+### 为什么 103 格判证据不足
+
+全是保守判断，没有一条判错。按原因分：
+
+- **行名由两列拼成，记录按两级存。** 第 8 集一行是“任务 + 表示”，例如 `SST-2 | causal JEPA`；记录在 `jepa_probe_results.json` 的 `tasks/sst2/jepa/linear_accuracy`，任务和表示各占一级。列推断只认一个通配级，所以 44 格都是“该列无法从多行推断出一致的结果字段”。R@1 只有 STS-B 有，路径只差表示一级，所以 R@1 这一列验证上了。
+- **一格写两个数。** 第 10 集的 `0.828 / 0.752`（linear / kNN）会拆成两条主张，但每行的记录在不同文件里（`jepa_probe_anchor.json`、`jepa_probe_top2.json`、`jepa_probe_results.json`），行名和记录里的键也对不上，16 格全部证据不足。`sentence rank` 的 `165 / 369` 在记录里是 165.46，规则要求整数打印时完全相等，所以说找不到。
+- **基线不在同一个对象里。** 主结果表的列推断到 `final_metrics.json` 的 `controlled_comparison_same_epochs_3/*`，基线的数在同一个文件的 `vs_baselines_same_test_split/` 下，所以多数类、next-token、零样本这几行“在推断的结果字段中找不到对应条目”。同一张表的 Brier、ECE、noul、macro-F1 列是从逐种子 CSV 算出的均值，能对上的行不到一半，推断不出列。
+- **行名吃进了占位符。** `majority , , , ,`、`pretrained Qwen, causal — —`：空单元格里的逗号和破折号被并进了行名。这一点不影响这次的判定，但会让名字匹配更难。
+- **第 7 集的 MSE / cosine 两列**推断不出结果字段，`pretrained Qwen, causal` 一行和 `baseline_pretrained_qwen` 没有对上。
+
+### 两条需要人工确认
+
+F106（第 171 行 `STS-B bidirectional JEPA R@1 0.019`）和 F110（第 172 行 `bidirectional frozen Qwen 0.247`）：列推断到 `jepa_probe_results.json`，但这两行的数在 `jepa_probe_bidir_results.json`。规则取到的是另一行（causal）的记录，数值不同，也发现这条记录更像是别的行的，所以判证据不足并提示人工确认，没有判冲突。0.7.4 加的这道检查在这里起了作用。
+
+### 怎么读
+
+- **没有错误肯定，没有错报冲突，引用全部正确。** 但只有 5 格标注是非“已验证”，错误肯定率的上界很宽。这个项目也没有真实冲突，所以这次只测到了 recall 和引用。
+- **已验证 recall 26.7%。** 和第七次（25.8%）差不多。漏掉的格子主要集中在三类：两级行名（44 格）、带单位或科学计数法的数（20 格）、一格两数且每行一个文件（16 格）。
+- 这个仓库现在还是留出集。只要有规则因为它改动，它就转为 dev。
 
 ## 0.7.11：pandas 汇总表和模型缩写（开发集）
 
