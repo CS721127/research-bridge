@@ -158,7 +158,7 @@ WebLogin 剩下的 9 格基线证据不足，原因有两个，这一版都修�
 
 ## 第七次留出测量（0.7.9，提交 c5733a9，只用规则）
 
-项目 `CanYouImag/WebLogin_Anomaly_Detection`（`bf62ac2`，MIT），网络入侵检测，提交了运行日志、逐种子 CSV 和逐类 CSV。核对 `RESULTS.md`、`README.md`、`paper/main.tex` 三份报告里所有带数字的表格单元格（第一列除外），一共 59 格，不抽样。范围、标注规则和代码版本在任何工具输出之前写进了 `var/researchbridge/heldout7/PREREGISTERED.md`；格子清单 `cells.json` 先于标注生成；标注冻结时记了哈希。规则只跑一次。这个仓库没有批准发给模型，所以没有模型运行。
+项目 `CanYouImag/WebLogin_Anomaly_Detection`（`bf62ac2`，AGPL-3.0），网络入侵检测，提交了运行日志、逐种子 CSV 和逐类 CSV。核对 `RESULTS.md`、`README.md`、`paper/main.tex` 三份报告里所有带数字的表格单元格（第一列除外），一共 59 格，不抽样。范围、标注规则和代码版本在任何工具输出之前写进了 `var/researchbridge/heldout7/PREREGISTERED.md`；格子清单 `cells.json` 先于标注生成；标注冻结时记了哈希。规则只跑一次。这个仓库没有批准发给模型，所以没有模型运行。
 
 | 指标（59 格） | 只用规则 |
 |---|---:|

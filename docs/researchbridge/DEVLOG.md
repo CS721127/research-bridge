@@ -863,7 +863,7 @@ beyond-click-sim 规则单独跑要 27 分钟。剖析显示 97% 的时间在 `i
 
 ## 2026-12-04 · 第七次留出测量（0.7.9，只用规则）
 
-新仓库 `CanYouImag/WebLogin_Anomaly_Detection`（`bf62ac2`，MIT，804 KB），用户批准克隆。选它的理由和备选写在 `var/researchbridge/heldout7/SELECTION.md`：按列表顺序，第一个通过元数据筛选的候选。
+新仓库 `CanYouImag/WebLogin_Anomaly_Detection`（`bf62ac2`，AGPL-3.0，804 KB），用户批准克隆。选它的理由和备选写在 `var/researchbridge/heldout7/SELECTION.md`：按列表顺序，第一个通过元数据筛选的候选。
 
 顺序：先写预注册（代码冻结在 c5733a9），再用自己的脚本列出格子（`cells.json`，59 格），然后直接查日志、CSV 和 `src/` 写标注（`labels/_build_weblogin.py`），记下两份文件的哈希，最后才运行规则，只跑一次。没有调用模型：这个仓库没有批准上传。
 
