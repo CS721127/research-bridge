@@ -88,9 +88,14 @@ def _alter_source(h: Harness, table: list[Claim], c: Claim) -> tuple[locate.Entr
     h._infer_rest(table)
     derived = h.checker.derived.get(key)
     # Alter the value this cell is actually checked against, not a free-text copy that was set aside.
-    m = derived["source"] if derived else h.checker.col_maps.get(key)
-    e = locate.mapped_entry(h.index, m, locate.claim_tokens(c)) if m else None
-    if c.id in h.checker.pivots and key not in h.checker.col_maps:
+    mapped = locate.column_map(h.checker.col_maps, c.context)
+    m = derived["source"] if derived else mapped
+    if derived or not m:
+        e = locate.mapped_entry(h.index, m, locate.claim_tokens(c)) if m else None
+    else:  # the record the check reads, which may sit in a file that names the row better
+        best = locate.row_entries(h.index, m, c)[0]
+        e = best[0] if best and len({x.value for x in best}) == 1 else None
+    if c.id in h.checker.pivots and mapped is None:
         e = h.checker.pivots[c.id]["entry"]
     if e is None or e.value == 0:
         return None

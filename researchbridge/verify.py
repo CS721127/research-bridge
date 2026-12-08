@@ -204,7 +204,7 @@ class Checker:
                                    record=lambda ix: {"files": ix.files, "numbers": ix.entries})
             self.col_maps = self.tool("infer_column_maps", {"claims": len(tables)},
                                       lambda: locate.infer_column_maps(tables, self.index),
-                                      record=lambda ms: {f"{t}:{c}": v for (t, c), v in ms.items()}) or {}
+                                      record=lambda ms: {":".join(map(str, k)): v for k, v in ms.items()}) or {}
             self.derived = self.tool("infer_derived_columns", {"claims": len(tables)},
                                      lambda: locate.infer_derived_columns(tables, self.index, self.col_maps),
                                      record=lambda ds: {f"{t}:{c}": {k: v for k, v in d.items() if k != "source"}
@@ -316,7 +316,8 @@ class Checker:
         if a:  # the report says this is an aggregate, so a single run that equals it is not its source
             return self.check_aggregate_cell(c, a, label, claim_ev)
         # A column that already maps stays with its record: a second route to a copy would hide a change to the first.
-        pivot = self.pivots.get(c.id) if (ctx["table"], ctx["col"]) not in self.col_maps else None
+        m = locate.column_map(self.col_maps, ctx)
+        pivot = self.pivots.get(c.id) if m is None else None
         if pivot:
             e = pivot["entry"]
             return self.add(c, "table_value", VERIFIED,
@@ -324,10 +325,12 @@ class Checker:
                              f"{e.path}#{e.pointer} = {e.value:.6g}"],
                             "报告数值与结果文件一致；行与字段的对应由同一行所有列的数值一致推断，没有核对行的文字含义。",
                             evidence=[claim_ev, self._entry_ev(e)])
-        m = self.col_maps.get((ctx["table"], ctx["col"]))
         if m:
             target, places = locate.scaled_target(c.value, c.places, m["scale"])
             mapping = f"列“{c.metric}”按 {m['support']}/{m['rows']} 行的数值与行标签一致，推断对应 {m['path']} 中的 {m['template']}"
+            if m.get("block"):
+                mapping = (f"列“{c.metric}”在不同分块对应不同字段；在“{m['block']}”分块中按 {m['support']}/{m['rows']} 行"
+                           f"的数值与行标签一致，推断对应 {m['path']} 中的 {m['template']}")
             if m.get("own_folder"):
                 mapping += "（与报告在同一目录）"
             if m["scale"] != ctx.get("scale", "1"):
@@ -336,8 +339,18 @@ class Checker:
                 mapping += f"（{', '.join(m['also'][:2])} 也有相同数值）"
             if m.get("condition"):
                 mapping += "；条件由多行数值推断：" + "，".join(f"{k}={v}" for k, v in sorted(m["condition"].items()))
-            _, best = locate.best_by_label(ctoks, locate.names_row(c, locate.entries_for(self.index, m["path"], m["template"], ctoks)))
-            best = locate.apply_condition(best, m.get("condition") or {})
+            best, elsewhere = locate.row_entries(self.index, m, c)
+            if elsewhere:
+                path, k, here, agrees, theirs = elsewhere
+                if not agrees:
+                    return self.add(c, "table_value", INSUFFICIENT,
+                                    [f"报告写 {label}", mapping,
+                                     f"同一目录下 {path} 中同一字段的记录更符合这一行的名字（{k} 个词对 {here} 个）："
+                                     + "；".join(f"{e.pointer}={e.value:.6g}" for e in theirs[:3]) + "，与报告不一致"],
+                                    "推断文件里的记录对这一行的名字对得不全，名字更符合的文件又与报告不一致：这个文件是按一行的名字选的，"
+                                    "不能单独判冲突，也不能用前者核实。", "确认这一行对应的结果记录",
+                                    [claim_ev] + [self._entry_ev(e) for e in theirs[:1]], needs_review=True)
+                mapping += f"；{path} 中同一字段的记录更符合这一行的名字（{k} 个词对 {here} 个），改用这个文件"
             if not best:
                 return self.add(c, "table_value", INSUFFICIENT, [f"报告写 {label}", mapping, f"{m['path']} 中没有与该行标签匹配的条目"],
                                 "该行在推断的结果字段中找不到对应条目。", "确认该行对应的结果记录", [claim_ev])

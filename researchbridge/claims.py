@@ -174,13 +174,17 @@ class Extractor:
             # Every cell is a number, so the first one is the row's key: | 20 | 0.826 | 76.69% |
             row, start = _strip_markup(cells[0]), 1
         scope = " ".join(s for s in (_row_scope(headers[0]) if headers else "", getattr(self, "_section", "")) if s)
+        # | SST-2 | causal JEPA | ...: the first of several name cells is the row's block. A column can mean a
+        # different field in each block (accuracy for SST-2, Spearman for STS-B).
+        block = labels[0] if len(labels) >= 2 and labels[0] and not labels[0].isdigit() else ""
         added = False
         for i, cell in enumerate(cells[start:], start=start):
             if i < start or i >= len(headers):
                 continue
             parts = _compound(cell)
             if parts:
-                self._compound_cell(loc, headers[i], self._groups[i] if i < len(self._groups) else "", row, i, cell, parts, scope)
+                self._compound_cell(loc, headers[i], self._groups[i] if i < len(self._groups) else "", row, i, cell, parts, scope,
+                                    block)
                 added = True
                 continue
             num = _first_number(cell)
@@ -196,6 +200,8 @@ class Extractor:
             context = {"table": self._table, "column": header, "group": group, "row": row, "col": i, "scale": scale}
             if scope:
                 context["scope"] = scope
+            if block:
+                context["block"] = block
             if getattr(self, "_section", ""):
                 context["section"] = self._section
             std = re.search(r"±\s*(\d+(?:\.\d+)?)", shown)
@@ -214,7 +220,7 @@ class Extractor:
         return added
 
     def _compound_cell(self, loc: Locator, header: str, group: str, row: str, col: int, cell: str,
-                       parts: list[tuple[Decimal, int, bool]], scope: str) -> None:
+                       parts: list[tuple[Decimal, int, bool]], scope: str, block: str = "") -> None:
         names = [h.strip() for h in header.split("/")]
         names = names if len(names) == len(parts) else [header] * len(parts)
         shown = _strip_markup(cell)
@@ -225,6 +231,8 @@ class Extractor:
                        "scale": scale, "cell": col, "part": k, "part_name": names[k]}
             if scope:
                 context["scope"] = scope
+            if block:
+                context["block"] = block
             if getattr(self, "_section", ""):
                 context["section"] = self._section
             self.add("table_value", loc.text or "", loc, context=context, metric=f"{group} {header}[{k + 1}]".strip(),

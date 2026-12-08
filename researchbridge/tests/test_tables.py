@@ -1212,3 +1212,94 @@ def test_row_counts_written_with_commas_are_verified_against_the_records(tmp_pat
     claims, checker = check(tmp_path)
     by_id = {f.claim_id: f.status for f in checker.findings}
     assert len(claims) == 9 and {by_id[c.id] for c in claims} == {VERIFIED}
+
+
+def blocks_project(tmp_path: Path, cell: str = "0.828", stsb: bool = True, bidir_cell: str = "0.698") -> Path:
+    """| task | representation | linear |: accuracy for SST-2 rows, Spearman for STS-B rows, as in mini-jepa."""
+    tasks = {"sst2": {"jepa": {"linear_accuracy": 0.82798}, "frozen_qwen": {"linear_accuracy": 0.84748},
+                      "simcse": {"linear_accuracy": 0.84404}}}
+    if stsb:
+        tasks["stsb"] = {"jepa": {"linear_spearman": 0.46166}, "frozen_qwen": {"linear_spearman": 0.47874},
+                         "simcse": {"linear_spearman": 0.74656}}
+    _w(tmp_path / "results" / "probe_results.json", {"tasks": tasks})
+    _w(tmp_path / "results" / "probe_bidir_results.json", {"tasks": {"sst2": {"jepa": {"linear_accuracy": 0.69839}},
+                                                                    "stsb": {"jepa": {"linear_spearman": 0.06443}}}})
+    rows = [["SST-2", "causal JEPA", cell], ["SST-2", "frozen Qwen", "0.847"], ["SST-2", "SimCSE", "0.844"],
+            ["STS-B", "causal JEPA", "0.462"], ["STS-B", "frozen Qwen", "0.479"], ["STS-B", "SimCSE", "0.747"],
+            ["STS-B", "BERT MLM", "0.550"], ["SST-2", "bidirectional JEPA", bidir_cell]]
+    _w(tmp_path / "report.md", table(["task", "representation", "linear"], rows))
+    return tmp_path
+
+
+def test_a_column_can_mean_a_different_field_in_each_block(tmp_path: Path) -> None:
+    _, ch = check(blocks_project(tmp_path))
+    for row in ("SST-2 causal JEPA", "SST-2 frozen Qwen", "STS-B causal JEPA", "STS-B SimCSE"):
+        assert status_of(ch, row, "linear") == VERIFIED
+    assert status_of(ch, "STS-B BERT MLM", "linear") == INSUFFICIENT  # no record of its own
+
+
+def test_a_wrong_cell_in_a_block_is_a_conflict(tmp_path: Path) -> None:
+    _, ch = check(blocks_project(tmp_path, cell="0.838"))
+    assert status_of(ch, "SST-2 causal JEPA", "linear") == CONFLICTING
+    assert status_of(ch, "SST-2 frozen Qwen", "linear") == VERIFIED
+
+
+def test_one_block_mapping_alone_does_not_split_the_column(tmp_path: Path) -> None:
+    _, ch = check(blocks_project(tmp_path, stsb=False))
+    assert status_of(ch, "SST-2 causal JEPA", "linear") == INSUFFICIENT
+
+
+def test_a_number_hyphenated_onto_a_word_is_part_of_the_name(tmp_path: Path) -> None:
+    _w(tmp_path / "out" / "models.json", {"models": {"resnet50": {"top1": 0.7613}, "vgg16": {"top1": 0.7159},
+                                                     "vit": {"top1": 0.8102}}})
+    _w(tmp_path / "report.md", table(["model", "top-1"], [["ResNet-50", "0.7613"], ["VGG-16", "0.7159"],
+                                                         ["ViT", "0.8102"], ["ResNet-18", "0.6976"]]))
+    _, ch = check(tmp_path)
+    assert status_of(ch, "ResNet-50", "top-1") == VERIFIED
+    assert status_of(ch, "VGG-16", "top-1") == VERIFIED
+    # ResNet-18 has no record: resnet50 is another model, not a wrong number for this one.
+    assert status_of(ch, "ResNet-18", "top-1") == INSUFFICIENT
+
+
+def test_the_same_field_in_a_file_that_names_the_row_better_is_used(tmp_path: Path) -> None:
+    _, ch = check(blocks_project(tmp_path))
+    assert status_of(ch, "SST-2 bidirectional JEPA", "linear") == VERIFIED
+    f = next(f for f in ch.findings if "“SST-2 bidirectional JEPA”" in f.facts[0])
+    assert any("probe_bidir_results.json" in (e.locator.path or "") for e in f.evidence)
+
+
+def test_a_better_named_file_can_confirm_a_number_but_not_contradict_it(tmp_path: Path) -> None:
+    # The file is chosen from this row's name alone, so a disagreement there is not a conflict; the row falls back to
+    # the mapped file, whose record is the causal row's.
+    _, ch = check(blocks_project(tmp_path, bidir_cell="0.708"))
+    assert status_of(ch, "SST-2 bidirectional JEPA", "linear") == INSUFFICIENT
+
+
+def test_a_better_named_file_in_another_folder_is_another_run(tmp_path: Path) -> None:
+    root = blocks_project(tmp_path)
+    (root / "results" / "probe_bidir_results.json").rename(root / "probe_bidir_results.json")
+    _, ch = check(root)
+    assert status_of(ch, "SST-2 bidirectional JEPA", "linear") != VERIFIED
+
+
+def test_two_files_naming_the_row_equally_well_change_nothing(tmp_path: Path) -> None:
+    root = blocks_project(tmp_path)
+    _w(root / "results" / "probe_bidir_copy.json", {"tasks": {"sst2": {"jepa": {"linear_accuracy": 0.71}}}})
+    _, ch = check(root)
+    assert status_of(ch, "SST-2 bidirectional JEPA", "linear") != VERIFIED
+
+
+def test_a_single_letter_does_not_make_another_file_name_the_row_better(tmp_path: Path) -> None:
+    # The "b" of STS-B would stand for "bidir" as an initial; the causal row's record is in probe_results.json.
+    _, ch = check(blocks_project(tmp_path))
+    assert status_of(ch, "STS-B causal JEPA", "linear") == VERIFIED
+    f = next(f for f in ch.findings if "“STS-B causal JEPA”" in f.facts[0])
+    assert all("bidir" not in (e.locator.path or "") for e in f.evidence)
+
+
+def test_another_rows_number_is_not_verified_when_a_sibling_file_names_the_row_better(tmp_path: Path) -> None:
+    # bidirectional JEPA copied from causal JEPA: probe_results.json's jepa record holds 0.828, but it is not this row's.
+    _, ch = check(blocks_project(tmp_path, bidir_cell="0.828"))
+    assert status_of(ch, "SST-2 bidirectional JEPA", "linear") == INSUFFICIENT
+    f = next(f for f in ch.findings if "“SST-2 bidirectional JEPA”" in f.facts[0])
+    assert f.needs_review

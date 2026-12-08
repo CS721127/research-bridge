@@ -499,7 +499,13 @@ def _document_usable_for(path: str, report: str) -> bool:
 def claim_tokens(c: Any) -> set[str]:
     # Parentheticals in a column group ("StyTr2 (primary)") describe the role, not the row.
     group = re.sub(r"\(.*?\)", " ", c.context.get("group", ""))
-    return set(tokens(c.context["row"])) | set(tokens(group)) | set(tokens(c.context.get("scope", "")))
+    return set(tokens(c.context["row"])) | set(tokens(group)) | set(tokens(c.context.get("scope", ""))) \
+        | hyphen_joined(c.context["row"])
+
+
+def hyphen_joined(text: str) -> set[str]:
+    """SST-2, VGG-16, STS-B: a hyphenated name is often one key in the records (sst2, vgg16, stsb)."""
+    return {"".join(m.split("-")).lower() for m in re.findall(r"(?<![0-9A-Za-z.])[0-9A-Za-z]+(?:-[0-9A-Za-z]+)+(?![0-9A-Za-z.])", text)}
 
 
 def infer_column_maps(claims: list[Any], idx: Index) -> dict[tuple[str, int], dict[str, Any]]:
@@ -529,7 +535,97 @@ def infer_column_maps(claims: list[Any], idx: Index) -> dict[tuple[str, int], di
         m = m or _choose_location(structured, cs, idx) or _choose_location(votes, cs, idx)
         if m:
             maps[col_key] = m
+        else:
+            maps.update(_block_maps(col_key, cs, idx))
     return maps
+
+
+def _block_maps(col_key: tuple[str, int], cs: list[Any], idx: Index) -> dict[tuple, dict[str, Any]]:
+    """A column of | task | representation | that holds accuracy for SST-2 rows and Spearman for STS-B rows has no
+    one field. Each block is then inferred on its own, as if it were its own table, but only when at least two
+    blocks map: one block mapping alone does not show that the column changes meaning between blocks."""
+    blocks: dict[str, list[Any]] = {}
+    for c in cs:
+        blocks.setdefault(c.context.get("block", ""), []).append(c)
+    if "" in blocks or len(blocks) < 2:
+        return {}
+    out = {}
+    for b, sub in blocks.items():
+        votes: Counter = Counter()
+        for c in sub:
+            votes.update(_cell_votes(c, idx))
+        structured = Counter({k: v for k, v in votes.items() if not _is_text(k)})
+        m = _choose_location(structured, sub, idx)
+        if m:
+            m["block"] = b
+            out[col_key + (b,)] = m
+    return out if len(out) >= 2 else {}
+
+
+def better_named_elsewhere(idx: Index, m: dict[str, Any], c: Any, best: list[Entry]) -> tuple[str, list[Entry], int, int, bool] | None:
+    """The same field in another file whose records name this row more fully than the mapped file's best record.
+
+    | SST-2 | bidirectional JEPA | maps with its column to jepa_probe_results.json, whose jepa record does not say
+    "bidirectional"; jepa_probe_bidir_results.json holds the same field under a name that does. Only a strictly
+    better name counts, and only one file may have it: copies named as well as the mapped record change nothing.
+    Lookups inside each file still use every word of the row, as everywhere else.
+
+    Only a file beside the mapped one: a run in another folder that shares a word with the row is another run
+    (qwen3_8b ablation vs qwen36_27b comparison). The last element says whether its record agrees with the report.
+    The file is chosen from one row's name, not from many rows, so it can confirm a number but not contradict it; and
+    when it disagrees, the mapped file's record is still not this row's (it names the row less fully), so neither
+    decides."""
+    tpl = m["template"]
+    if not tpl.startswith("/") or "*" in m["path"]:
+        return None
+    # Whole words only: the "b" of STS-B is not an initial for "bidir".
+    ctoks = {t for t in claim_tokens(c) if len(t) > 1}
+    here = max((_matched(ctoks, e) for e in best), default=0)
+    if here >= len(ctoks):
+        return None
+    fixed = [k.lower() for k in tpl.strip("/").split("/") if k != "*"]
+    paths = set.intersection(*(idx.by_segment.get(k, set()) for k in fixed)) if fixed else set()
+    mapped = PurePosixPath(m["path"])
+    target, places = scaled_target(c.value, c.places, m["scale"])
+    found: dict[str, tuple[int, list[Entry]]] = {}
+    for p in sorted(paths):
+        here_path = PurePosixPath(p)
+        if p == m["path"] or here_path.parent != mapped.parent or here_path.suffix != mapped.suffix or is_document(p):
+            continue
+        hits = label_hits(ctoks, names_row(c, entries_for(idx, p, tpl, claim_tokens(c))))
+        hits = apply_condition(hits, m.get("condition") or {})
+        if hits and _matched(ctoks, hits[0]) > here:
+            found[p] = (_matched(ctoks, hits[0]), hits)
+    if not found:
+        return None
+    top = max(k for k, _ in found.values())
+    winners = [p for p, (k, _) in found.items() if k == top]
+    if len(winners) != 1:
+        return None
+    _, es = best_by_label(claim_tokens(c), found[winners[0]][1])
+    agrees = len({e.value for e in es}) == 1 and _rounds_to(es[0].value, target, places)
+    return winners[0], es, top, here, agrees
+
+
+def row_entries(idx: Index, m: dict[str, Any], c: Any) -> tuple[list[Entry], tuple[str, int, int, bool, list[Entry]] | None]:
+    """The records a mapped column checks this row against, and (file, words, words, agrees, its records) when a
+    sibling file names the row better. When that file disagrees there are no records to check against."""
+    ctoks = claim_tokens(c)
+    _, best = best_by_label(ctoks, names_row(c, entries_for(idx, m["path"], m["template"], ctoks)))
+    best = apply_condition(best, m.get("condition") or {})
+    elsewhere = better_named_elsewhere(idx, m, c, best)
+    if elsewhere:
+        path, es, k, here, agrees = elsewhere
+        return (es if agrees else []), (path, k, here, agrees, es)
+    return best, None
+
+
+def column_map(maps: dict[tuple, dict[str, Any]], ctx: dict[str, Any]) -> dict[str, Any] | None:
+    """The column's mapping, or its block's when the column means a different field in each block."""
+    m = maps.get((ctx["table"], ctx["col"]))
+    if m is None and ctx.get("block"):
+        m = maps.get((ctx["table"], ctx["col"], ctx["block"]))
+    return m
 
 
 def _is_text(vote: tuple[str, str, str]) -> bool:
@@ -677,7 +773,11 @@ def names_row(c: Any, entries: list[Entry]) -> list[Entry]:
     # A leading integer before words is a row number, "1 animal", not part of what the row measures.
     numbers = {t for t in tokens(re.sub(r"^\d+\s+(?=\D)", "", c.context["row"])) if t.isdigit()}
     if numbers:
-        entries = [e for e in entries if numbers <= e.labels]
+        # A number hyphenated onto a word is part of a name: SST-2 is the record key sst2.
+        joined: dict[str, set[str]] = {}
+        for word, n in re.findall(r"(?<![0-9A-Za-z])([A-Za-z]+)-(\d+)(?![0-9A-Za-z.])", c.context["row"]):
+            joined.setdefault(n, set()).add((word + n).lower())
+        entries = [e for e in entries if all(n in e.labels or joined.get(n, set()) & e.labels for n in numbers)]
     if not c.context.get("scope"):
         return entries
     return [e for e in entries if _matched(own, e)]
@@ -1019,9 +1119,10 @@ def infer_derived_columns(claims: list[Any], idx: Index, maps: dict[tuple[str, i
             for base, base_claim in rows.items():
                 if len(base) < 3 or base.lower() not in header:
                     continue
-                for (t, src), m in maps.items():
-                    if t != table or src == col:
+                for key, m in maps.items():
+                    if len(key) != 2 or key[0] != table or key[1] == col:  # a block's mapping is not the whole column's
                         continue
+                    t, src = key
                     b = mapped_entry(idx, m, claim_tokens(base_claim))
                     if b is None:
                         continue
