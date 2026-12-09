@@ -1387,3 +1387,22 @@ def test_the_column_header_chooses_among_keys_that_name_the_row(tmp_path: Path) 
     _, ch = check(tmp_path)
     # "gamma f1" under a "loss" header: the key names the row but not the header, so a mismatch is not a conflict
     assert CONFLICTING not in {f.status for f in ch.findings if f.check == "table_value"}
+
+
+def rank_project(tmp_path: Path, jepa: str = "165") -> Path:
+    _w(tmp_path / "probe.json", {"tasks": {r: {"effective_rank": v, "linear": l} for r, v, l in
+                                           (("jepa", 165.46, 0.828), ("frozen", 236.2, 0.847), ("random", 157.05, 0.575))}})
+    _w(tmp_path / "report.md", table(["representation", "linear", "effective rank"],
+                                     [["jepa", "0.828", jepa], ["frozen", "0.847", "236"], ["random", "0.575", "157"]]))
+    return tmp_path
+
+
+def test_a_large_whole_number_is_a_rounded_measurement(tmp_path: Path) -> None:
+    _, ch = check(rank_project(tmp_path))
+    assert status_of(ch, "jepa", "effective rank") == VERIFIED
+    assert status_of(ch, "random", "effective rank") == VERIFIED
+
+
+def test_a_large_whole_number_off_by_one_is_a_conflict(tmp_path: Path) -> None:
+    _, ch = check(rank_project(tmp_path, jepa="166"))
+    assert status_of(ch, "jepa", "effective rank") == CONFLICTING

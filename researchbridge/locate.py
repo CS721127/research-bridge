@@ -111,8 +111,10 @@ class Index:
 
 def _rounds_to(value: float, target: Decimal, places: int) -> bool:
     """Would a report print this value as target? Formatters differ on ties, so half-up, half-even and the
-    binary-exact result of printf all count. An integer cell must match exactly: 3.37 is not "3" in a rating."""
-    if places <= 0:
+    binary-exact result of printf all count. A small integer cell must match exactly: 3.37 is not "3" in a rating.
+    From 100 up a whole number carries enough digits to be a rounded measurement: an effective rank of 165.46 is
+    printed as 165, and a count is stored exactly anyway."""
+    if places <= 0 and (abs(target) < 100 or places < 0):
         return Decimal(repr(value)) == target
     try:
         q = Decimal(1).scaleb(-places)
