@@ -53,6 +53,7 @@ class Harness:
         for key in ch.derived:
             ch.col_maps.pop(key, None)
         ch.aggregates = locate.infer_aggregate_columns(table_claims, self.index, ch.col_maps)
+        ch.keyed = locate.infer_keyed_rows(table_claims, self.index, ch.col_maps, ch.pivots)
 
     def status(self, table_claims: list[Claim], target: Claim) -> str:
         """Run the real column inference and the real check on a (possibly mutated) table."""
@@ -97,6 +98,9 @@ def _alter_source(h: Harness, table: list[Claim], c: Claim) -> tuple[locate.Entr
         e = best[0] if best and len({x.value for x in best}) == 1 else None
     if c.id in h.checker.pivots and mapped is None:
         e = h.checker.pivots[c.id]["entry"]
+    keyed = h.checker.keyed.get(c.id)
+    if e is None and not derived and mapped is None and keyed and len({x.value for x in keyed["entries"]}) == 1:
+        e = keyed["entries"][0]
     if e is None or e.value == 0:
         return None
     old = e.value
@@ -189,7 +193,8 @@ def run(project: Path) -> dict[str, Any]:
             other = by_row.get((x.context["row"], b if x.context["col"] == a else a)) if x.context["col"] in (a, b) else None
             moved.append(dataclasses.replace(x, value=other.value, places=other.places, display=other.display) if other else x)
         st = h.statuses(moved)
-        changed_cells = [x for x in moved if x.context["col"] in (a, b)]
+        before = {x.id: x.value for x in table}
+        changed_cells = [x for x in moved if x.value != before[x.id]]  # a cell with nothing to swap with is not a test
         swap.update(st[x.id] for x in changed_cells)
 
     injected = sum(sum(v.values()) for v in results.values())

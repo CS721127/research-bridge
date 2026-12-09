@@ -181,6 +181,12 @@ class Extractor:
         for i, cell in enumerate(cells[start:], start=start):
             if i < start or i >= len(headers):
                 continue
+            with_units = _with_units(cell)
+            if with_units:
+                self._compound_cell(loc, headers[i], self._groups[i] if i < len(self._groups) else "", row, i, cell,
+                                    [(v, p, False) for v, p, _ in with_units], scope, block, [u for _, _, u in with_units])
+                added = True
+                continue
             parts = _compound(cell)
             if parts:
                 self._compound_cell(loc, headers[i], self._groups[i] if i < len(self._groups) else "", row, i, cell, parts, scope,
@@ -212,7 +218,7 @@ class Extractor:
             added = True
         # A cell with a number that became no claim must say so: nobody would otherwise know it was never checked.
         for i, cell in enumerate(cells):
-            if i == 0 or (start <= i < len(headers) and (_first_number(cell) is not None or _compound(cell))):
+            if i == 0 or (start <= i < len(headers) and (_first_number(cell) is not None or _compound(cell) or _with_units(cell))):
                 continue
             if CELL_NUMBER.search(_strip_markup(cell)):
                 head = headers[i] if i < len(headers) else ""
@@ -220,22 +226,33 @@ class Extractor:
         return added
 
     def _compound_cell(self, loc: Locator, header: str, group: str, row: str, col: int, cell: str,
-                       parts: list[tuple[Decimal, int, bool]], scope: str, block: str = "") -> None:
+                       parts: list[tuple[Decimal, int, bool]], scope: str, block: str = "",
+                       units: list[str] | None = None) -> None:
         names = [h.strip() for h in header.split("/")]
         names = names if len(names) == len(parts) else [header] * len(parts)
+        # | Batch 1 median / p95 | 28.0 ms / 41.0 ms |: the row names each part when the header does not.
+        row_parts = _row_parts(row, len(parts)) if len(parts) > 1 and len(set(names)) == 1 else None
         shown = _strip_markup(cell)
         for k, (value, places, pct) in enumerate(parts):
-            scale = "pct" if pct else _header_scale(header)
+            unit = units[k] if units else ""
+            scale = "pct" if pct else (unit_scale(unit) if unit else _header_scale(header))
             # Position within the cell is its own column for inference: 97/3/2 is three different fields.
             context = {"table": self._table, "column": header, "group": group, "row": row, "col": col + k / 10 if k else col,
-                       "scale": scale, "cell": col, "part": k, "part_name": names[k]}
+                       "scale": scale}
+            if len(parts) > 1:
+                context.update({"cell": col, "part": k, "part_name": names[k]})
+            if unit:
+                context["unit"] = unit
+            if row_parts:
+                context["part_row"] = row_parts[k]
             if scope:
                 context["scope"] = scope
             if block:
                 context["block"] = block
             if getattr(self, "_section", ""):
                 context["section"] = self._section
-            self.add("table_value", loc.text or "", loc, context=context, metric=f"{group} {header}[{k + 1}]".strip(),
+            metric = f"{group} {header}[{k + 1}]".strip() if len(parts) > 1 else f"{group} {header}".strip()
+            self.add("table_value", loc.text or "", loc, context=context, metric=metric,
                      value=value, places=places, display=shown)
 
     def latex_tables(self, path: str, lines: list[str]) -> None:
@@ -390,7 +407,51 @@ def _compound(cell: str) -> list[tuple[Decimal, int, bool]] | None:
 
 def _is_numeric_cell(cell: str) -> bool:
     # A list of integers is not checked, but it is not part of the row's name either.
-    return _first_number(cell) is not None or _compound(cell) is not None or bool(INTEGER_LIST.fullmatch(_strip_markup(cell)))
+    return _first_number(cell) is not None or _compound(cell) is not None or bool(INTEGER_LIST.fullmatch(_strip_markup(cell))) \
+        or _unit_measurement(cell)
+
+
+def _unit_measurement(cell: str) -> bool:
+    """12.98 s, 1,348.9 MB, 28 ms / 41 ms are measurements. A whole number with a unit (16GB, 80 GB, 3 h) is as often a
+    setting that names the row, so it stays part of the name, as before units were read."""
+    parts = _with_units(cell)
+    return bool(parts) and (len(parts) > 1 or any(p > 0 for _, p, _ in parts))
+
+
+# A unit after a number says what the number measures: 12.98 s, 28.0 ms, 35.7 questions/s, 1,348.9 MB.
+UNITS = ("questions/s", "samples/s", "tokens/s", "images/s", "req/s", "tok/s", "img/s", "it/s", "q/s", "qps",
+         "seconds", "minutes", "hours", "secs", "sec", "min", "ms", "us", "µs", "μs", "s", "h",
+         "kib", "mib", "gib", "kb", "mb", "gb", "tb")
+_ONE_UNIT = r"([-−+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*(" + "|".join(re.escape(u) for u in UNITS) + r")(?![A-Za-z0-9_/])"
+UNIT_CELL = re.compile(r"\s*" + _ONE_UNIT + r"(?:\s*/\s*" + _ONE_UNIT + r")*\s*", re.I)
+
+
+def _with_units(cell: str) -> list[tuple[Decimal, int, str]] | None:
+    """[(value, places, unit)] for a cell of numbers that each carry a unit: "28.0 ms / 41.0 ms". None otherwise."""
+    text = _join_thousands(_strip_markup(cell)).replace("−", "-")
+    if not UNIT_CELL.fullmatch(text):
+        return None
+    out = []
+    for m in re.finditer(_ONE_UNIT, text, re.I):
+        num = parse_number(m[1])
+        if num is None:
+            return None
+        out.append((num[0], num[1], m[2].lower().replace("μ", "µ")))
+    return out if 0 < len(out) <= MAX_CELL_NUMBERS else None
+
+
+def unit_scale(unit: str) -> str:
+    """The scale a unit cell is compared under first; scale_options adds the other plausible storage."""
+    return {"ms": "ms", "us": "us", "µs": "us"}.get(unit, "1")
+
+
+def _row_parts(row: str, n: int) -> list[str] | None:
+    """"Batch 1 median / p95" with a two-number cell: the parts are "Batch 1 median" and "Batch 1 p95"."""
+    segs = [x.strip() for x in row.split("/")]
+    if len(segs) != n or not all(segs):
+        return None
+    prefix = segs[0].rsplit(" ", 1)[0] if " " in segs[0] else ""
+    return [segs[0]] + [f"{prefix} {x}".strip() for x in segs[1:]]
 
 
 def _row_scope(header: str) -> str:
@@ -400,7 +461,7 @@ def _row_scope(header: str) -> str:
 
 
 def _first_number(cell: str) -> tuple[Decimal, int] | None:
-    m = re.match(r"^\s*([-−+]?(?:\d+(?:\.\d+)?|\.\d+))\s*%?\s*(?:±\s*\d+(?:\.\d+)?\s*%?)?(?:\s*\[.*\])?\s*$",
+    m = re.match(r"^\s*([-−+]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?)\s*%?\s*(?:±\s*\d+(?:\.\d+)?(?:[eE][-+]?\d+)?\s*%?)?(?:\s*\[.*\])?\s*$",
                  _join_thousands(_strip_markup(cell)))
     if not m:
         return None

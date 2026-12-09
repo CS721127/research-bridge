@@ -1303,3 +1303,87 @@ def test_another_rows_number_is_not_verified_when_a_sibling_file_names_the_row_b
     assert status_of(ch, "SST-2 bidirectional JEPA", "linear") == INSUFFICIENT
     f = next(f for f in ch.findings if "“SST-2 bidirectional JEPA”" in f.facts[0])
     assert f.needs_review
+
+
+def bench_project(tmp_path: Path, load: str = "12.98 s", vram: str = "1,348.9 MB", tokens_cell: str = "0") -> Path:
+    """| Metric | Value | with units, as mini-jepa's benchmark tables; two devices in two files."""
+    _w(tmp_path / "results" / "benchmark_gpu.json", {
+        "model_load_s": 12.9788, "first_request_latency_s": 1.038, "peak_vram_mb": 1348.9,
+        "batches": {"1": {"median_s": 0.027996, "p95_s": 0.041013, "throughput_qps": 35.72},
+                    "8": {"median_s": 0.029096, "p95_s": 0.031853, "throughput_qps": 274.95}},
+        "tokens_generated_per_decision": 0})
+    _w(tmp_path / "results" / "benchmark_cpu.json", {
+        "model_load_s": 23.04, "first_request_latency_s": 0.1311,
+        "batch_1": {"median_s": 0.091265, "p95_s": 0.10792, "throughput_questions_per_s": 10.96}})
+    _w(tmp_path / "report.md", "GPU\n\n" + table(["Metric", "Value"], [
+        ["Model load", load], ["First request", "1.04 s"], ["Batch 1 median / p95", "28.0 ms / 41.0 ms"],
+        ["Batch 1 throughput", "35.7 questions/s"], ["Batch 8 median / p95", "29.1 ms / 31.9 ms"],
+        ["Peak inference VRAM", vram], ["Tokens generated per decision", tokens_cell]])
+        + "\nCPU\n\n" + table(["Metric", "Value"], [
+        ["Model load", "23.04 s"], ["First request", "131.1 ms"], ["Batch 1 median / p95", "91.3 ms / 107.9 ms"],
+        ["Batch 1 throughput", "11.0 questions/s"], ["Tokens generated per decision", "0"]]))
+    return tmp_path
+
+
+def keyed_status(ch, row: str, display: str, nth: int = 0) -> tuple[str, str]:
+    found = [f for f in ch.findings if f.check == "table_value" and f"“{row}”" in f.facts[0] and f.facts[0].endswith(display)]
+    f = found[nth]
+    return f.status, next((e.locator.path + "#" + (e.locator.pointer or "") for e in f.evidence[1:]), "")
+
+
+def test_a_metric_value_table_is_checked_row_by_row_against_one_file(tmp_path: Path) -> None:
+    _, ch = check(bench_project(tmp_path))
+    assert keyed_status(ch, "Model load", "12.98 s") == (VERIFIED, "results/benchmark_gpu.json#/model_load_s")
+    assert keyed_status(ch, "Model load", "23.04 s") == (VERIFIED, "results/benchmark_cpu.json#/model_load_s")
+    # milliseconds against a key in seconds; each part of "median / p95" against its own key
+    assert keyed_status(ch, "Batch 1 median / p95", "28.0 ms / 41.0 ms", 0) == (VERIFIED, "results/benchmark_gpu.json#/batches/1/median_s")
+    assert keyed_status(ch, "Batch 1 median / p95", "28.0 ms / 41.0 ms", 1) == (VERIFIED, "results/benchmark_gpu.json#/batches/1/p95_s")
+    assert keyed_status(ch, "First request", "131.1 ms")[0] == VERIFIED
+    assert keyed_status(ch, "Batch 1 throughput", "11.0 questions/s") == (
+        VERIFIED, "results/benchmark_cpu.json#/batch_1/throughput_questions_per_s")
+    assert keyed_status(ch, "Peak inference VRAM", "1,348.9 MB")[0] == VERIFIED  # all row words but one
+    assert keyed_status(ch, "Tokens generated per decision", "0", 0)[0] == VERIFIED
+    assert keyed_status(ch, "Tokens generated per decision", "0", 1)[0] == INSUFFICIENT  # no such key for the CPU
+
+
+def test_a_wrong_value_under_a_key_naming_the_whole_row_is_a_conflict(tmp_path: Path) -> None:
+    _, ch = check(bench_project(tmp_path, load="13.98 s"))
+    assert keyed_status(ch, "Model load", "13.98 s")[0] == CONFLICTING
+
+
+def test_a_wrong_value_under_a_key_naming_part_of_the_row_needs_a_person(tmp_path: Path) -> None:
+    _, ch = check(bench_project(tmp_path, vram="1,448.9 MB"))
+    f = next(f for f in ch.findings if "“Peak inference VRAM”" in f.facts[0])
+    assert f.status == INSUFFICIENT and f.needs_review
+
+
+def test_seconds_are_not_compared_with_a_key_in_another_kind_of_unit(tmp_path: Path) -> None:
+    _, ch = check(bench_project(tmp_path, vram="1,348.9 s"))
+    assert keyed_status(ch, "Peak inference VRAM", "1,348.9 s")[0] != VERIFIED
+
+
+def test_units_and_scientific_notation_are_extracted(tmp_path: Path) -> None:
+    _w(tmp_path / "report.md", table(["方法", "说明", "time", "TV"], [["a", "16GB", "12.98 s", "2.4e-6"]]))
+    claims, unextracted = extract(ingest(tmp_path), ["report.md"])
+    assert {(float(c.value), c.places, c.context.get("unit", "")) for c in claims} == {(12.98, 2, "s"), (2.4e-6, 7, "")}
+    assert not unextracted
+    assert next(c for c in claims).context["row"] == "a 16GB"  # a whole number with a unit still names the row
+
+
+def test_rows_named_by_a_seed_number_are_not_key_value_rows(tmp_path: Path) -> None:
+    # Vulnerability-detectors: | 42 | 0.8877 | ... beside per_seed/42/detector_seed = 42. The row's number is not a field.
+    _w(tmp_path / "summary.json", {"per_seed": {s: {"detector_seed": int(s), "original": {"f1": f}, "restyled": {"f1": g}}
+                                                for s, f, g in (("42", 0.8877, 0.859), ("43", 0.9016, 0.89), ("44", 0.8807, 0.7663))}})
+    _w(tmp_path / "report.md", table(["seed", "Original F1", "Restyled F1"],
+                                     [["42", "0.8877", "0.8590"], ["43", "0.9016", "0.8900"], ["44", "0.8807", "0.7663"]]))
+    _, ch = check(tmp_path)
+    assert CONFLICTING not in {f.status for f in ch.findings if f.check == "table_value"}
+
+
+def test_the_column_header_chooses_among_keys_that_name_the_row(tmp_path: Path) -> None:
+    _w(tmp_path / "out.json", {"alpha": {"f1": 0.81, "loss": 1.25, "steps": 9.5}, "beta": {"f1": 0.72, "loss": 1.5, "steps": 8.5},
+                               "gamma": {"f1": 0.66, "loss": 1.75, "steps": 7.5}})
+    _w(tmp_path / "report.md", table(["name", "loss"], [["alpha loss", "1.25"], ["beta steps", "8.5"], ["gamma f1", "0.67"]]))
+    _, ch = check(tmp_path)
+    # "gamma f1" under a "loss" header: the key names the row but not the header, so a mismatch is not a conflict
+    assert CONFLICTING not in {f.status for f in ch.findings if f.check == "table_value"}

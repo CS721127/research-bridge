@@ -410,7 +410,7 @@ def template(entry: Entry, claim_tokens: set[str]) -> str:
 
 def scale_options(scale: str) -> list[str]:
     """A "%" or "ms" header does not say how the file stores the number; multi-row agreement decides."""
-    return {"pct": ["pct", "1"], "ms": ["1", "e-3"]}.get(scale, [scale])
+    return {"pct": ["pct", "1"], "ms": ["1", "e-3"], "us": ["1", "e-6"]}.get(scale, [scale])
 
 
 def scaled_target(value: Decimal, places: int, scale: str) -> tuple[Decimal, int]:
@@ -618,6 +618,146 @@ def row_entries(idx: Index, m: dict[str, Any], c: Any) -> tuple[list[Entry], tup
         path, es, k, here, agrees = elsewhere
         return (es if agrees else []), (path, k, here, agrees, es)
     return best, None
+
+
+# Units, as a cell writes them and as a key ends: model_load_s, peak_vram_mb, throughput_qps.
+TIME_UNITS = {"s": 1, "sec": 1, "secs": 1, "seconds": 1, "ms": 1e-3, "us": 1e-6, "µs": 1e-6,
+              "min": 60, "mins": 60, "minutes": 60, "h": 3600, "hr": 3600, "hours": 3600}
+MEMORY_UNITS = {"kb": "k", "kib": "k", "mb": "m", "mib": "m", "gb": "g", "gib": "g", "tb": "t"}
+RATE_UNITS = {"qps", "q/s", "questions/s", "it/s", "samples/s", "tokens/s", "tok/s", "req/s", "img/s", "images/s", "per_s"}
+
+
+def _unit_kind(u: str) -> str:
+    return "time" if u in TIME_UNITS else "memory" if u in MEMORY_UNITS else "rate" if u in RATE_UNITS else ""
+
+
+def key_unit(e: Entry) -> str:
+    """The unit a record's key ends with: model_load_s -> s, peak_vram_mb -> mb. Empty when it names none."""
+    named = [k for k in e.keys if not k.isdigit()]
+    words = tokens(named[-1]) if named else []
+    if len(words) >= 2 and words[-2] == "per" and words[-1] in TIME_UNITS:  # throughput_questions_per_s is a rate
+        return "per_s"
+    return words[-1] if words and _unit_kind(words[-1]) else ""
+
+
+def unit_scales(c: Any, e: Entry) -> list[str]:
+    """Scales under which this cell can be compared with this record, given both units. Empty when they cannot be:
+    a time is not a size, and "12.98 s" is not a field stored in milliseconds (that would need rounding to tens)."""
+    unit, stored = c.context.get("unit", ""), key_unit(e)
+    if not unit:
+        return [] if stored else scale_options(c.context.get("scale", "1"))
+    kind = _unit_kind(unit)
+    if not stored:
+        return scale_options(c.context.get("scale", "1"))
+    if kind != _unit_kind(stored):
+        return []
+    if kind == "time":
+        ratio = TIME_UNITS[unit] / TIME_UNITS[stored]
+        return {1: ["1"], 1e-3: ["e-3"], 1e-6: ["e-6"]}.get(ratio, [])
+    if kind == "memory":
+        return ["1"] if MEMORY_UNITS[unit] == MEMORY_UNITS[stored] else []
+    return ["1"]
+
+
+def _row_words(c: Any) -> set[str]:
+    name = c.context.get("part_row") or c.context["row"]
+    return set(tokens(name)) | hyphen_joined(name)
+
+
+GENERIC_HEADERS = {"value", "values", "result", "results", "number", "metric", "measurement", "值", "数值", "结果"}
+
+
+def _column_words(c: Any) -> set[str]:
+    """What the column header says the number is, unless it only says "Value"."""
+    words = set(tokens(c.context.get("part_name") or c.context["column"]))
+    return set() if words <= GENERIC_HEADERS else words
+
+
+def _key_fit(words: set[str], e: Entry) -> tuple[int, int]:
+    """(row words the record's keys name, key words the row does not name), units and positions aside."""
+    keys = [t for k in e.keys for t in tokens(k)]
+    if key_unit(e) == "per_s":
+        keys = keys[:-2]
+    matched = sum(1 for t in words if any(_token_matches(t, u) for u in keys))
+    extra = sum(1 for u in set(keys) if not u.isdigit() and not _unit_kind(u)
+                and not any(_token_matches(t, u) for t in words))
+    return matched, extra
+
+
+def _names_record(words: set[str], fit: tuple[int, int]) -> bool:
+    """All of the row's words, or all but one when at least two match: "Peak inference VRAM" is peak_vram_mb."""
+    return bool(words) and (fit[0] == len(words) or (fit[0] >= 2 and fit[0] >= len(words) - 1))
+
+
+def infer_keyed_rows(claims: list[Any], idx: Index, maps: dict[tuple, dict[str, Any]],
+                     pivots: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """| Metric | Value | tables: each row is its own field, named by the row (Model load -> model_load_s).
+
+    No one field serves the column, so the column cannot be inferred. Instead the rows must agree on the file:
+    at least three rows, and at least half, hold their number under a key that names them in the same file. Each
+    row is then checked against the key there that names it best, with units reconciled (ms against a _s key)."""
+    groups: dict[tuple[str, Any], list[Any]] = {}
+    for c in claims:
+        if c.id in pivots or column_map(maps, c.context) is not None:
+            continue
+        groups.setdefault((c.context["table"], c.context.get("cell", c.context["col"])), []).append(c)
+    out: dict[str, dict[str, Any]] = {}
+    for cs in groups.values():
+        # A row called 42 is a numbered row (a seed), not the name of a field.
+        cs = [c for c in cs if any(not t.isdigit() for t in _row_words(c))]
+        rows = {c.context.get("part_row") or c.context["row"] for c in cs}
+        if len(rows) < 3:
+            continue
+        votes: Counter = Counter()
+        leaves: dict[str, set[str]] = {}
+        for c in cs:
+            # Zero and small counts are stored everywhere: they can be checked, but they cannot choose the file.
+            if not c.value or (_low_information(c) and not c.context.get("unit")):
+                continue
+            hits = _keyed_hits(c, idx)
+            votes.update({e.path for e in hits})
+            for e in hits:
+                leaves.setdefault(e.path, set()).add(e.leaf)
+        top = votes.most_common(2)
+        if not top or top[0][1] < 3 or top[0][1] * 2 < len(rows) or (len(top) == 2 and top[1][1] == top[0][1]):
+            continue
+        path, n = top[0]
+        # Rows that all hold one field (/reports/*/wrong) are an ordinary column; that is column inference's to decide.
+        if len(leaves[path]) < 3:
+            continue
+        for c in cs:
+            words, header = _row_words(c), _column_words(c)
+            fits = []
+            for e in idx.by_path[path]:
+                if not e.keys or e.text:
+                    continue
+                f = _key_fit(words, e)
+                if _names_record(words, f):
+                    # Most row words named, then most header words, then fewest other key words.
+                    fits.append(((f[0], _key_fit(header, e)[0] if header else 0, -_key_fit(words | header, e)[1]), e))
+            if not fits:
+                out[c.id] = {"path": path, "support": n, "rows": len(rows), "entries": []}
+                continue
+            best = max(f for f, _ in fits)
+            es = [e for f, e in fits if f == best]
+            out[c.id] = {"path": path, "support": n, "rows": len(rows), "entries": es,
+                         "full": best[0] == len(words) and best[1] == len(header)}
+    return out
+
+
+def _keyed_hits(c: Any, idx: Index) -> list[Entry]:
+    """Records holding this cell's number under a key that names its row, with compatible units."""
+    words = _row_words(c)
+    seen, out = set(), []
+    for sc in ("1", "pct", "e-3", "e-6"):
+        target, places = scaled_target(c.value, c.places, sc)
+        for e in idx.matching(target, places):
+            if id(e) in seen or not e.keys or e.text or sc not in unit_scales(c, e) or not _usable_for(e, c.locator.path):
+                continue
+            if _names_record(words, _key_fit(words, e)):
+                seen.add(id(e))
+                out.append(e)
+    return out
 
 
 def column_map(maps: dict[tuple, dict[str, Any]], ctx: dict[str, Any]) -> dict[str, Any] | None:

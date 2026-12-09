@@ -52,6 +52,7 @@ class Checker:
         self._subject = ""  # what the current project-level check is about (part of the finding's stable key)
         self.index: locate.Index | None = None
         self.col_maps: dict[tuple[str, int], dict[str, Any]] = {}
+        self.keyed: dict[str, dict[str, Any]] = {}
         self.columns: dict[tuple[str, Any], list[Claim]] = {}  # every cell of a table column, for checks across rows
         self.pivots: dict[str, dict[str, Any]] = {}
         self.derived: dict[tuple[str, int], dict[str, Any]] = {}
@@ -212,6 +213,11 @@ class Checker:
             self.pivots = self.tool("infer_pivots", {"claims": len(tables)},
                                     lambda: locate.infer_pivots(tables, self.index),
                                     record=lambda ps: {cid: {k: v for k, v in x.items() if k != "entry"} for cid, x in ps.items()}) or {}
+            self.keyed = self.tool("infer_keyed_rows", {"claims": len(tables)},
+                                   lambda: locate.infer_keyed_rows(tables, self.index, self.col_maps, self.pivots),
+                                   record=lambda ks: {cid: {"path": x["path"], "support": x["support"], "rows": x["rows"],
+                                                            "keys": [e.pointer for e in x["entries"][:3]]}
+                                                      for cid, x in ks.items()}) or {}
             for key in self.derived:  # recomputing from stored results beats a position in free text
                 self.col_maps.pop(key, None)
             self.aggregates = self.tool("infer_aggregate_columns", {"claims": len(tables)},
@@ -424,6 +430,9 @@ class Checker:
         d = self.derived.get((ctx["table"], ctx["col"]))
         if d:
             return self.check_derived_cell(c, d, label, claim_ev)
+        k = self.keyed.get(c.id)
+        if k:
+            return self.check_keyed_cell(c, k, label, claim_ev)
         hits = self.index.matching(target, places)
         _, best = locate.best_by_label(ctoks, hits)
         if best:
@@ -441,6 +450,34 @@ class Checker:
     def _entry_ev(self, e: locate.Entry) -> Evidence:
         role = "secondary" if locate.is_document(e.path) else "primary"
         return self.ev(e.path, e.value, role=role, pointer=e.pointer, page=e.page, line=e.line, cell=e.cell)
+
+    def check_keyed_cell(self, c: Claim, k: dict[str, Any], label: str, claim_ev: Evidence) -> None:
+        """A row of a | Metric | Value | table: the file comes from many rows, the field from this row's name."""
+        rule = f"表中 {k['support']}/{k['rows']} 行的数值都在 {k['path']} 中以行名为键的字段里，推断这张表对应这个文件，每一行对应名字最符合的字段"
+        es = k["entries"]
+        if not es:
+            return self.add(c, "table_value", INSUFFICIENT, [f"报告写 {label}", rule, f"{k['path']} 中没有以这一行的名字为键的字段"],
+                            "这一行在推断的文件里没有对应字段。", "确认这一行对应的结果记录", [claim_ev])
+        scales = {sc for e in es for sc in locate.unit_scales(c, e)}
+        if len({e.value for e in es}) > 1 or not scales:
+            why = "多个字段与这一行的名字同样符合且数值不同" if len({e.value for e in es}) > 1 else "单位对不上"
+            return self.add(c, "table_value", INSUFFICIENT,
+                            [f"报告写 {label}", rule, why + "：" + "；".join(f"{e.pointer}={e.value:.6g}" for e in es[:3])],
+                            "无法确定这一行对应哪个字段。", "确认这一行对应的结果记录", [claim_ev], needs_review=True)
+        e = es[0]
+        ok = any(locate._rounds_to(e.value, *locate.scaled_target(c.value, c.places, sc)) for sc in locate.unit_scales(c, e))
+        unit = c.context.get("unit")
+        stored = locate.key_unit(e)
+        shown = f"{e.path}#{e.pointer} = {e.value:.6g}" + (f"（字段单位 {stored}，报告单位 {unit}）" if unit and stored and unit != stored else "")
+        facts = [f"报告写 {label}", rule, shown + f"（按报告精度 {'一致' if ok else '不一致'}）"]
+        ev = [claim_ev, self._entry_ev(e)]
+        if ok:
+            return self.add(c, "table_value", VERIFIED, facts, "报告数值与以这一行的名字为键的字段一致；表与文件的对应由多行推断。", evidence=ev)
+        if k.get("full"):
+            return self.add(c, "table_value", CONFLICTING, facts,
+                            "这张表的其他行与这个文件一致，以这一行的全部名字为键的字段与报告不一致。", "核对这一行的数值或结果文件", ev)
+        self.add(c, "table_value", INSUFFICIENT, facts + ["字段名只对上了这一行名字的一部分"],
+                 "数值不一致，但字段和这一行的对应不够确定，不能断定报告错了。", "确认这一行对应的结果记录", ev, needs_review=True)
 
     def check_aggregate_cell(self, c: Claim, a: dict[str, Any], label: str, claim_ev: Evidence) -> None:
         """A mean, optionally with a spread, that no file stores: recompute it from the records it summarises."""
