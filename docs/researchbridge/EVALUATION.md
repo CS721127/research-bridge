@@ -1,5 +1,10 @@
 # ResearchBridge case sets and evaluation
 
+> The real projects scored here are unpublished work of the author. Their names are replaced by neutral identifiers —
+> project A, project B, project C — and their files and labels stay outside this repository. What is published is the
+> method: the labelling rules below, the case-set builder and the mutation procedure, so the same evaluation can be
+> reproduced on a project of your own.
+
 This corresponds to the evaluation requirements of section 7 of the transition document. It answers one question:
 does the Phase 2 agent really improve on the no-agent baseline?
 

@@ -1,5 +1,10 @@
 # ResearchBridge development log
 
+> The real projects measured in this log are unpublished work of the author. Their names are replaced by neutral
+> identifiers — project A, project B, project C — and neither their files nor their labels are part of this repository.
+> The rules, the labelling procedure and the synthetic case set are, so every measurement described here can be
+> repeated on a project of your own.
+
 ## 2026-11-03 · Phase 0 audit and the Phase 1 vertical slice
 
 ### What was done
@@ -220,7 +225,7 @@ verified; that is a documented limit and is not counted as an escape.
 
 ### What was not verified
 
-- **The table logic has only run on one real project plus synthetic data.** project C kept for
+- **The table logic has only run on one real project plus synthetic data.** Project C, kept for
   out-of-sample checking (read-only, 1,241 files unchanged before and after) and the default report of the
   biomedical NER project contain no table cells, so nothing was actually tested there.
 - Column mappings were only spot-checked by hand: 24 were checked one by one in the previous round; of the new
