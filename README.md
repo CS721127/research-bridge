@@ -1,16 +1,89 @@
 # ResearchBridge
 
-Read-only verification of research claims against the run records in a local project directory.
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
+[![Version 0.7.14](https://img.shields.io/badge/version-0.7.14-informational.svg)](pyproject.toml)
+[![Status: beta](https://img.shields.io/badge/status-beta-yellow.svg)](pyproject.toml)
+
+**Read-only verification of research claims against the run records in a local project directory.**
 
 ResearchBridge reads the reports in a research directory, extracts the concrete claims they make, links each claim to
 the run records that are supposed to support it, checks that link with deterministic tools, and writes a Markdown/JSON
-report in which every conclusion points back to a file and a position.
+report in which **every conclusion points back to a file and a position**.
 
-**It never writes into the research directory, and by default it calls no external model.** The same input always gives
-the same report.
+- **Read-only.** It never writes into the research directory.
+- **Deterministic.** The same input always gives the same report; there is no model call unless you ask for one.
+- **It abstains instead of guessing.** Evidence that cannot be found is reported as *insufficient evidence*, never as
+  a conflict, and a number is only called verified together with the location it was read from.
+- **Nothing leaves your machine** unless you explicitly pass `--allow-llm-upload`.
 
 - Development log: [docs/researchbridge/DEVLOG.md](docs/researchbridge/DEVLOG.md)
 - Evaluation method, labelling rules and measured results: [docs/researchbridge/EVALUATION.md](docs/researchbridge/EVALUATION.md)
+
+## Table of contents
+
+[Why this exists](#why-this-exists) · [What it looks like](#what-it-looks-like) · [How it works](#how-it-works) ·
+[Install](#install) · [Quick start](#quick-start) · [Commands](#commands) · [Output](#output) ·
+[Statuses](#statuses) · [What is checked](#what-is-checked) ·
+[Generic table verification](#generic-table-verification) ·
+[Optional model-assisted investigation](#optional-model-assisted-investigation) ·
+[Mutation testing](#mutation-testing) · [Case-set evaluation](#case-set-evaluation) ·
+[Known limits](#known-limits) · [Modules](#modules) · [Tests](#tests) ·
+[Repository layout](#repository-layout) · [Contributing](#contributing) · [License](#license)
+
+## Why this exists
+
+A research report states numbers: an MAE per method, the best round, how many documents were used, which files were
+kept. Checking those against the run directories behind them is slow, and the failure modes are subtle — the same
+number appears in three files, a column was copied from another row, a partial evaluation was quoted as final.
+
+Two common approaches both fall short. Doing it by hand does not scale. Handing the report to a language model scales,
+but the model writes the verdict, and a verdict without a citation is not checkable.
+
+ResearchBridge takes a third route: **rules read the values, compare them and decide; a model may only propose where
+to look.** Every finding carries the file, and the line, JSON pointer, cell or page the evidence came from, so a
+reader can check the checker.
+
+## What it looks like
+
+The report under test:
+
+```markdown
+| 方法  | MAE    |
+|-------|--------|
+| alpha | 0.2134 |
+| beta  | 0.1786 |   <- one digit was typed wrong
+| gamma | 0.3021 |
+| delta | 0.2544 |
+```
+
+What ResearchBridge writes (excerpt of `report.md`; the tool's output is in Chinese):
+
+```markdown
+## 结论概览
+
+| 状态     | 数量 |
+|----------|------|
+| 存在冲突 | 1    |
+| 证据不足 | 0    |
+| 尚未检查 | 0    |
+| 已验证   | 3    |
+
+## 存在冲突
+
+**F002 · 存在冲突 · table_value** — 主张 C002，report.md:4
+
+- 事实：报告写 "beta"·"MAE" = 0.1786
+- 事实：列"MAE"按 3/4 行的数值与行标签一致，推断对应 r.json 中的 /methods/*/mae
+- 事实：r.json#/methods/beta/mae = 0.1876（按报告精度 不一致）
+- 判断：同一列其他行与该结果字段一致，这一行不一致。
+- 建议：核对该行数值或结果文件
+- 证据：r.json#/methods/beta/mae sha256 738b8db9a692
+```
+
+In words: three rows agree with the result file, so the column mapping is established by the majority; the fourth row
+disagrees, so it is reported as a conflict with the exact pointer that was read. The three agreeing rows are listed as
+verified, each with its own pointer.
 
 ## How it works
 
@@ -21,17 +94,14 @@ report (.md / .tex)  →  claims  →  run records  →  evidence  →  findings
                                     to)                        / …)
 ```
 
-A claim is a number or a statement the report makes about a run. A run is a directory that holds the artefacts of one
-training or evaluation (`metrics.json`, `predictions.jsonl`, checkpoints, logs). A finding is the verdict for one
-claim, and it always carries the location of the evidence it was based on.
-
-## Requirements
-
-- Python 3.11 or newer
-- `pypdf` — the only runtime dependency, imported lazily and only when a PDF has to be read
-- `pytest` for the test suite (development extra)
+A **claim** is a number or a statement the report makes about a run. A **run** is a directory that holds the
+artefacts of one training or evaluation (`metrics.json`, `predictions.jsonl`, checkpoints, logs). A **finding** is the
+verdict for one claim, and it always carries the location of the evidence it was based on.
 
 ## Install
+
+Requires Python 3.11 or newer. The only runtime dependency is `pypdf`, imported lazily and only when a PDF has to be
+read; `pytest` comes with the development extra.
 
 ```bash
 python3 -m venv .venv
@@ -72,7 +142,7 @@ researchbridge review ./my-research
 ```
 
 (1 conflicting, 0 insufficient evidence, 0 not checked, 3 verified; 0 items need a decision.) Open `report.md` to read
-the findings; every finding names the file, and the line, JSON pointer, cell or page the evidence came from.
+the findings; `report.json` holds the same result with every tool execution and the full evidence index.
 
 ## Commands
 
@@ -129,7 +199,7 @@ conflict.
 command-line help and the status labels it prints are in Chinese — `已验证` (Verified), `存在冲突` (Conflicting),
 `证据不足` (Insufficient evidence), `尚未检查` (Not checked) — and the claim patterns are written for Chinese reports.
 
-## Checks currently supported
+## What is checked
 
 - **Metric values** — the reported value against the run's `metrics.json` (compared at the precision the report
   prints), independently recomputed from the per-item TP/FP/FN in `predictions.jsonl`.
@@ -302,6 +372,11 @@ once it is fixed):
   rating belongs to, for example). Those judgements are left to the optional model-assisted investigation.
 - Recall on a project the rules were never tuned on is low by design: the tool abstains (insufficient evidence)
   rather than guessing, and every number it does verify carries a citation that was checked.
+- Transposed tables (models as columns, metrics as rows) are only verified: a mismatch is reported as insufficient
+  evidence, not as a conflict.
+- It checks the records inside the directory. Not finding evidence does not mean a result is wrong, and it cannot
+  rule out that another record exists elsewhere.
+- It never retrains or re-runs an evaluation; "recomputed" always means recomputed from saved per-item counts.
 
 ## Modules
 
@@ -329,6 +404,20 @@ docs/researchbridge/       DEVLOG.md, EVALUATION.md
 pyproject.toml             package metadata and dependencies
 .env.example               optional model endpoint settings
 ```
+
+## Contributing
+
+Issues and pull requests are welcome. A few things that keep the project honest:
+
+- **Rules decide, models propose.** A change must not let a model write a verdict, and every finding must keep the
+  location of its evidence.
+- **Abstain rather than guess.** New evidence sources should end in *insufficient evidence* when they cannot be
+  pinned down, not in a weaker conflict.
+- **Determinism.** The same input must give the same report, and a model-assisted run must stay replayable with
+  `--agent-replay`.
+- **Run the tests** (`.venv/bin/python -m pytest -q`) and, for a rule change, the mutation run and the case-set
+  evaluation before opening a pull request.
+- Documentation is English; the tool's own output stays Chinese.
 
 ## License
 
