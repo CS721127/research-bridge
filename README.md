@@ -1,206 +1,255 @@
-# ResearchBridge（原 RecordBridge）
+# ResearchBridge
 
-**项目正在转型**：从采购业务多文档核对，转为面向个人科研的**研究证据与可复现性核验**。
-目标是把分散的科研文件连接成“研究主张 → 实验配置 → 实际运行 → 输出指标 → 原始证据”的可追溯链，并用工具检查它是否成立。
+Research evidence and reproducibility checks. Given a local research directory, ResearchBridge links the concrete
+claims in a report to the actual run records behind them, checks that link with deterministic tools, and writes a
+Markdown/JSON report in which every conclusion points back to a file and a position.
 
-- 迁移审查与方案：[MIGRATION_AUDIT.md](MIGRATION_AUDIT.md)
-- 当前可用：Phase 1 命令行工具 [researchbridge/](researchbridge/README.md)（只读、确定性、本地运行）
-- 研发记录：[docs/researchbridge/DEVLOG.md](docs/researchbridge/DEVLOG.md)
+**Read-only.** It never writes into the research directory, and by default it calls no external model.
 
-```bash
-services/api/.venv/bin/python -m researchbridge check <你的实验目录>
-```
+- Development log: [docs/researchbridge/DEVLOG.md](docs/researchbridge/DEVLOG.md)
+- Evaluation method, labelling rules and results: [docs/researchbridge/EVALUATION.md](docs/researchbridge/EVALUATION.md)
 
-以下是转型前 RecordBridge（采购核对）的说明，代码保持原样、测试照常可跑，快照标签 `recordbridge-v0.2`。
+## Install
 
----
-
-## RecordBridge（转型前）
-
-基于证据的多文档业务处理 Agent。首个场景：报价单（PDF）、采购单（XLSX）和送货单（图片）之间的采购核对。
-完整立项计划见 [docs/plan.md](docs/plan.md)。
-
-**当前状态：v0.2 进行中（本地运行）。** 一条完整流程可以重跑：导入材料 → 解析并保留来源 → 调查 → 人工澄清 →
-重新核对 → 批准指定版本 → 导出并验证。v0.2 已加入登录与组织隔离、数据库任务队列与独立 worker、
-数据库迁移和 PostgreSQL 支持。以下指标只来自 8 个合成开发批次，不是测试集结果。
-
-## 快速开始
-
-需要 Python 3.11+、Node 20+、Tesseract（macOS：`brew install tesseract`）。
+Python 3.11 or newer. The only runtime dependency is `pypdf`, and it is imported lazily, only when a PDF has to be
+read.
 
 ```bash
-python3 -m venv services/api/.venv
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"
 ```
+
+## Usage
 
 ```bash
-services/api/.venv/bin/pip install -r services/api/requirements.txt
+.venv/bin/python -m researchbridge scan  <project-dir>
+.venv/bin/python -m researchbridge check <project-dir>
 ```
+
+- `scan` — list the files, their parse status and the runs that were recognised.
+- `check` — extract claims, verify them, write the report. By default every `.md` at the project root is checked;
+  use `--report final_summary.md` to name reports explicitly and `--claims claims.json` to add claims.
+- `review` — list the items that need a human decision.
+- `decide` — record a decision, for example `--claim C012 --run eval_050_epoch_5 --note "the raw run"`, or
+  `--ack F150 --note "known field meaning"`. It takes effect on the next `check`.
+- `verify-report` — check whether a saved report still matches the current files (it reports staleness after files,
+  claims or decisions change).
+
+Reports, decisions and the audit log are written to `var/researchbridge/<directory-name>-<hash>/` (override with
+`RESEARCHBRIDGE_HOME`): `report.md`, `report.json` (every tool execution and the evidence index), `decisions.json`,
+`runs.jsonl`.
+
+## Statuses
+
+| Status | Meaning |
+|---|---|
+| Verified | An unambiguous matching run record was found and a deterministic check passed |
+| Conflicting | Two locatable sources give incompatible records for the same thing |
+| Insufficient evidence | The claim may be right, but material is missing, the run attribution is ambiguous, or the evaluation is incomplete |
+| Not checked | The material exists but no check was run (for example a statement no rule can turn into a claim) |
+
+"Verified" is not "reproduced". Evidence that cannot be found is recorded as insufficient evidence, never as a
+conflict.
+
+**Language.** This documentation is in English, but the tool itself is not translated: the generated reports, the
+command-line help and the status labels it prints are in Chinese — `已验证` (Verified), `存在冲突` (Conflicting),
+`证据不足` (Insufficient evidence), `尚未检查` (Not checked) — and the claim patterns are written for Chinese reports.
+
+## Checks currently supported
+
+- **Metric values** — the reported value against the run's `metrics.json` (compared at the precision the report
+  prints), independently recomputed from the per-item TP/FP/FN in `predictions.jsonl`.
+- **Evaluation completeness** — a run with only `metrics.partial.json` is not accepted as a final result.
+- **Best round** — re-selected among all candidate rounds using the recorded selection rule; insufficient evidence
+  when not every candidate was evaluated.
+- **Counts** — TP/FP/FN, JSON failure counts, number of training documents, dev size, number of evaluations that
+  passed verification, seed.
+- **Retention and location of files** — predictions, error details, verification files, checkpoints (a directory
+  existing is distinguished from weights existing), code, logs.
+- **Excluded configurations** and **test set not evaluated** (these only describe records inside this directory).
+- **Project level** — summary files (such as `best_models.json`) compared item by item against the raw runs,
+  checkpoint steps matched to rounds, comparability of the configurations of the runs being compared, ambiguous
+  field meanings, parse failures.
+- **Selected weights** — `weight_sha256` in `selection_info.json`-style records compared against the hash of the
+  actual weight file, and linked to the training checkpoint and the evaluation result.
+- **Hash manifests** — JSON manifests and `sha256sum` text manifests; manifests with a date or release in the name
+  are treated as snapshots.
+- **Multiple packages** — scanning can start from a parent directory; relative paths in a report are resolved
+  against the report's own folder. Claims are not extracted from instruction files such as AGENTS/CLAUDE/CODEX/TASK.
+- **Generic tables** (Markdown and LaTeX `tabular`) — see the next section.
+
+## Generic table verification
+
+Every numeric cell of a report table becomes a claim (row label × column header) and is located in the aggregated
+result files (JSON/CSV; per-sample files named by hash and files over 5 MB are skipped).
+
+| Rule | Content |
+|---|---|
+| Row-label gate | A location with the same number but a different row label is not evidence; it is only recorded as "possibly a coincidence" |
+| Column mapping | Decided by **more than half of the rows** (at least 2) pointing at the same file and path template; one row cannot prove itself, and the value 0 does not vote |
+| Ties | Different files tie as mutual corroboration; inside one file a field with exactly one value per row wins (`selected_epoch` over `history/*/epoch`); a remaining tie means no mapping |
+| Conditions | When a row has several records (one per budget, for example), the condition (`budget=0.5`) is inferred from the majority of rows and written into the facts |
+| Units | A `%` or millisecond column is tried in both storage forms, and the rows decide |
+| Metric \| value tables | A table whose rows are different fields (`Model load \| 12.98 s`): when at least three rows find a different field in the same file whose key name matches the row name *and* whose number matches, each row uses the field in that file whose key name fits best. Row names that are only numbers do not take part; a conflict requires the key name to match the whole row name and the header |
+| Numbers with units | `12.98 s`, `131.1 ms`, `35.7 questions/s`, `1,348.9 MB` are compared after unit conversion; times and sizes are never compared with each other. An integer with a unit (`16GB`) is part of the row name |
+| Derived columns | When a column header contains the name of a row of the same table and the value equals "source column − that row", it is recomputed at the result file's own precision |
+| Several records | When another location agrees on every other row and differs only on this one, it is recorded as a conflict and a human is asked; files alone cannot tell a copy from a different run. Small integers and free text cannot be used for this |
+| Integers | Integers below 100 must be exactly equal (a score `3` is not 3.37); from 100 upwards they are compared with rounding, so `165` matches a continuous quantity printed as an integer such as 165.46, while counts are stored exactly anyway |
+| Means | When a cell writes `±` or the column header says "mean", the mean is recomputed from the several records and the spread is checked; a single run that happens to be equal is not a source |
+| File names | A row name may live in a file or directory name (`logs/alpha.log`, `raw/beta/metrics.json`) |
+| Free text | YAML, logs, TXT, notebook output and PDF text are mapped by key name or by position in the line. Only used when there is no structured result, and held to a stricter standard; see `docs/researchbridge/EVALUATION.md` |
+| Printed tables | Aligned tables with column names in TXT, logs and notebook output are read as records: the small headings above (`Metric: "auroc"`, `split_name scores_test`) and the column names (`mean`, `std`) are both fields. The number after `±` is compared with `std` of the same record |
+| Sections inside a table | A bold row without numbers such as `\| **Gender** \| **AUROC** \|` is a section; the rows below belong to that dataset and metric, and each section infers its column mapping separately |
+| Other statistics of the same record | When a record holds a mean, `t_pm`, `t_int_l`, `std` and the like only answer the columns whose header names them |
+| Numbers in row names | Must match in full: `0.2` is not `temp_0.25`, and `2` is not a short form of `25`. A leading index (`1 animal`) does not count |
+| Records that match equally well | Before calling a conflict: if another record that matches this row equally well, each with a different qualifier (`= Yes` and `= No`), holds the reported number, the status becomes insufficient evidence and a human is asked. A record that merely has an extra qualifier (`uniform` and `uniform_delta`) does not count; copying its number is still a conflict |
+| Document sources | A LaTeX report does not accept PDF and TXT (they may have been generated from the report, which would be circular); other reports do not accept a document with the same name or a document inside a build directory; a verification that comes from a document is marked "not a run record" |
+| Own directory | When the report sits in a subdirectory, records in the same directory are preferred, and differences in other runs are not contradictions |
+| Column header meaning | A small vocabulary checks split names and common metric names, and only judges when both sides hit and differ; words outside the vocabulary produce no conclusion |
+| The record itself | A record whose status says failed is not a final result; stored precision, recall and F1 are recomputed from the TP/FP/FN of the same record |
+
+**Limits.** The correspondence between columns is inferred from the numbers. For columns outside the vocabulary
+(a "style gain", say), swapping two whole columns moves the mapping with the values and is not reported; the numeric
+check also does not judge whether the object the report talks about is the right one (which reviewer a rating belongs
+to, for example). Those judgements are left to the Phase 2 agent.
+
+## Model investigation (Phase 2, off by default)
 
 ```bash
-npm --prefix apps/web install
+.venv/bin/python -m researchbridge check PROJECT --agent
 ```
+
+Without the confirmation flag the command only lists what would be sent and exits; nothing is sent. After
+confirmation add `--allow-llm-upload`. The model reads the `NVIDIA_*` settings from `.env`, and usage is recorded in
+`var/researchbridge/llm_ledger.jsonl`.
+
+The model only proposes correspondences (which file, which path, which key each row and column maps to); it never
+draws a conclusion. The code reads the values, compares them and decides the status:
+
+| Rule | Content |
+|---|---|
+| Scope | Only cells the rules call insufficient evidence are handled; a conclusion the rules already reached is never changed |
+| Accepting a proposal | At least 3 distinct numbers must match (small integers do not count), covering at least half of the rows, with a match ratio of at least 80%, and both the name and the meaning must fit |
+| Row names | The shared words must single out this row in the table. When they do not, the row must have several numbers all matching, and must not produce a conflict |
+| No shared words | A citation that really exists in the file is required, otherwise the cell goes to a human and the status does not change |
+| Conflicts | A conflict found through a model proposal is always sent to a human |
+| Sources | In-line positions are not accepted; the rule that a document cannot prove itself applies here too |
+| Readable files | Only files inside the project can be read, and files that look like credentials (`.env`, `api_key`, …) cannot be read; search looks at names only, never at numbers |
+| Budget | 6 rounds and 3 proposals per table; when a proposal in the last two rounds is rejected because its address read no record, one extra round is given to fix the address (at most once per table, still inside the 3 proposals and the total request count; not granted for a numeric mismatch). 12 tables and 40 requests per run. Time is only a 2-hour safety ceiling: when the endpoint is slow, fewer tables are investigated rather than stopping early. Any failure keeps the rules' result |
+| Order | Tables whose report text names a result file go first, then tables with records in the same directory, and tables with no records at all go last. Reports take turns within a level; when a table yields no proposal, the remaining tables of the same report move to the back. A repeated read no longer returns content, and when rounds run low the model is told to submit or stop |
+| Errors | One endpoint error only skips this table and is retried once later; two errors in a row, a 429 or an exhausted budget end the run, and the results already obtained are kept |
+| Human confirmation | A candidate the code cannot confirm is attached only to the cells the proposal covers, stating the record position that was read, the number, whether it agrees with the report, and how many cells of the whole proposal agree. These notes are for people only and are not sent to the model; agreement does not change the status |
+| Addresses | List items, CSV rows and rows of a printed table can be selected by name (`/runs/[method=x]/mae`, `[dataset=ml-1m][negative_ratio={col:m}]/f1`, `[block=scores_test][name=x]/mean`), and must select exactly one record. `{col:column}` takes the text of another cell in the same report row and is used to tell same-named rows apart; it cannot take the column being verified, it cannot be a number with a decimal point, and records cannot be selected by value or by the field to be read. One record corresponds to one cell |
+| When an address is wrong | The model is told how many cells each kind of problem affects, with examples (one per kind, then per file, at most 4): the file does not exist, the address is malformed, nothing was selected (with the closest names, or the fields and blocks in the file), several records were selected (with the differing blocks). Only what is wrong with the address is said, never a number |
+| Keys | A key may be several named parts (`{row.run}`, `{row.method}`); only the parts the template uses count as names. When a key depends on both the row and the column, `cell_keys` (`{cell}`) is used: it can fill only part of an address, it cannot change the folder, every row must have its own name, and a name shared with another row goes to a human |
+| Wrong keys | When the record's name is clearly another row of the table, or the file holds another record of this row, the key counts as wrong: it is not evidence and is not shown to a human; the rest of the proposal needs 6 distinct matching numbers to be accepted |
+| Connection | Certificates are always verified; when `certifi` is present its root certificates are used |
+
+Proposals are saved in `report.json`. `--agent-replay report.json` recomputes with the same code and no model call,
+so the result is repeatable.
+
+## Mutation testing
 
 ```bash
-cp .env.example .env
+.venv/bin/python -m researchbridge.mutation PROJECT --json out.json
 ```
 
-启动 API（端口 8000）和前端（端口 5173），各开一个终端：
+Errors are injected in memory into cells that were verified (last-digit change, +10%, copying another row, digit
+transposition, a whole faked column, a tampered result file), and the number of cells still called verified is
+counted (the escapes). The research directory is never written to.
+
+This only measures sensitivity on projects the rules were tuned on; it says nothing about generalisation, which is
+what the case-set evaluation is for.
+
+## Case-set evaluation
 
 ```bash
-services/api/.venv/bin/uvicorn app.main:app --app-dir services/api --host 127.0.0.1 --port 8000 --reload
+.venv/bin/python -m researchbridge.evaluate
 ```
+
+Scores the system against hand-labelled cases. Method, labelling rules and results are in
+`docs/researchbridge/EVALUATION.md`.
+
+Status accuracy on held-out data, by version:
+
+| Version | Result | Note |
+|---|---|---|
+| 0.2.0 | 0% | |
+| 0.3.0 | 53.1% | unused tables of the same project |
+| 0.4.0 | 19.1% | a project never touched before; false positives 0/150, but 2 of the 5 verified cells cited the wrong source |
+| 0.5.0 | 65.6% | fixed what that run found; same tables, so this is an in-sample score |
+| 0.6.0 | verified recall 17/45, conflict recall 53/68, false positives 0 | same tables, in-sample |
+| 0.6.1 | — | fixed the 2 false conflicts reported below |
+| 0.7.14 | verified 90 → 104/146 | in-sample; integers from 100 upwards are compared with rounding |
+
+Out-of-sample runs on public repositories:
+
+- **0.5.0** on the next public repository: false positives 0/482, but verified recall 0/45 and conflict recall 0/68 —
+  the tool was essentially only abstaining.
+- **0.6.0** on another public repository: verified recall 42/195 with every citation correct, but 2 false conflicts;
+  that project has no real differences, so conflict recall could not be measured.
+- **0.7.3** (rules + model) on a sixth public repository: verified recall 5/256, false positives 0, the model brought
+  no improvement (all 4 mappings were rejected for malformed addresses), and the rules produced 5 false conflicts.
+- **0.7.9** on a seventh public repository, rules only: verified recall 8/31, false positives 0, every citation
+  correct; but conflict recall 0/7 and 1 false conflict (the name `MLP` also matched records of two other models).
+- **0.7.11** on an eighth public repository, rules only: verified recall 39/146, false positives 0/5, no false
+  conflicts, every citation correct; that project has no real conflicts. What was missed were mainly two-level row
+  names (task + representation), numbers with units, and two numbers in one cell.
+
+In-sample follow-ups on the tables that produced those findings (a repository that revealed a defect becomes dev
+once it is fixed):
+
+- **0.7.4** fixed the 5 false conflicts; cells called conflicting whose truth is not a conflict went from 5 to 0.
+- **0.7.5** extended the proposal address format; hand-written correct proposals raised verified from 5 to 13 on the
+  same tables and adversarial tests caused no misjudgement. These are offline, in-sample results and have not been
+  run with a real model.
+- **0.7.6** only made it faster, with every field of the result unchanged: the largest repository went from 27
+  minutes to about 2 minutes. Running the new format with a real model (dev set): on a beyond-click-sim sample
+  verified went from 5 to 18 and all 13 new cells checked out by hand with no misjudgement; on ptls there was no
+  improvement — the model got the structure right but the address details wrong.
+- **0.7.10** fixed the false conflict above: when one file holds records for several names, only the name that adds
+  no words beyond the row name is used. Verified 8 → 13 and false conflicts 1 → 0; the other 35 labelled projects
+  were unchanged row by row.
+- **0.7.11** learned to read pandas-printed summary tables (the leading integer is a row number, not a name) and
+  added a few common model abbreviations (XGB, LGBM, RF, LogReg). Verified 13 → 25/31; other projects unchanged.
+- **0.7.12** fixed two-level row names: a column may map to different fields in different blocks, `SST-2` matches
+  the key `sst2`, and when the same field of another file in the same directory fits this row's name better and the
+  number agrees, that file is used instead (it can only confirm, never produce a conflict). Verified 39 → 69/146,
+  false positives and false conflicts still 0.
+- **0.7.13** learned to read numbers with units (`12.98 s`, `28.0 ms / 41.0 ms`, where `ms` is converted against a
+  `_s` field) and "metric | value" tables: each row looks for the field whose key name fits best in the same file,
+  and a conflict requires the key name to match the whole row name and the header. Verified 69 → 90/146, false
+  positives and false conflicts still 0.
+- **0.7.14** compares integers from 100 upwards with rounding (`165` against 165.46) while integers below 100 must
+  still be exactly equal. Verified 90 → 104/146.
+
+## Modules
+
+`ingest.py` reading and hashing · `resolve.py` run discovery and identity · `claims.py` claim extraction ·
+`locate.py` numeric index and column mapping · `verify.py` deterministic checks · `agent.py` model investigation and
+proposal checking · `retrieval.py` keyword retrieval · `llm.py` model client and usage ledger · `mutation.py` mutation
+testing · `evaluate.py` and `evals/` case-set evaluation · `report.py` report and read-back verification · `cli.py`
+command line · `model.py` data objects.
+
+## Tests
+
+Synthetic data; the numbers are made up and say nothing about real experiments.
 
 ```bash
-npm --prefix apps/web run dev
+.venv/bin/python -m pytest researchbridge/tests -q
 ```
 
-如果 8000 端口已被别的项目占用，可把 API 换到其他端口，并用 `RB_API` 告诉前端，例如
-`RB_API=http://127.0.0.1:8010 npm --prefix apps/web run dev`。
-
-打开 http://localhost:5173 ，注册一个账号（会同时创建你的组织），从样例批次导入一个案件，点击“开始核对”。
-首次启动会自动执行数据库迁移。
-
-### 账号与组织
-
-- 注册时创建新组织并成为管理员；组织之间的案件、材料、证据、导出和已确认事实互不可见（跨组织访问一律返回 404）。
-- 密码用 scrypt 加盐哈希；登录会话的令牌只以哈希形式存库，通过 httpOnly cookie 传递。
-- 账号建好后可在 `.env` 中设 `ALLOW_REGISTRATION=false`，之后用命令行建号（在 `services/api` 下运行，会提示输入密码）：
-
-```bash
-.venv/bin/python -m app.cli create-user someone@example.com
-```
-
-### PostgreSQL 与独立 worker（可选）
-
-默认使用 SQLite，核对任务由 API 进程内的 worker 线程执行。需要更接近部署的形态时：
-
-```bash
-docker compose -f deploy/docker-compose.yml up -d
-```
-
-在 `.env` 中设置 `DATABASE_URL=postgresql+psycopg://recordbridge:recordbridge-dev@localhost:5433/recordbridge`
-和 `JOB_RUNNER=worker`，再单独启动一个或多个 worker（在 `services/api` 下运行）：
-
-```bash
-.venv/bin/python -m app.worker
-```
-
-任务存于 `jobs` 表，用条件更新认领，同一任务只会被一个 worker 执行；运行中每 5 秒心跳。worker 崩溃后，
-心跳超时（默认 90 秒）的任务会自动重新排队，从最后的检查点继续（已解析的材料不重解析、不重复建记录）；
-连续失败 3 次则标记失败。表结构由 Alembic 迁移管理（`services/api/migrations/`）。
-
-### 模型调查（可选）
-
-没有任何 key 时使用固定顺序的规则工作流。在 `.env` 中配置 key 后，调查阶段由模型通过工具驱动：读取证据、检索规则和目录、
-为每个未决问题撰写澄清问题、写总结和供应商沟通草稿。
-
-- **NVIDIA（免费，推荐先用）**：在 https://build.nvidia.com 申请 key，填入 `NVIDIA_API_KEY`。默认模型
-  `deepseek-ai/deepseek-v4.1-flash`，走 OpenAI 兼容接口（[agent/nvidia.py](services/api/app/agent/nvidia.py)）。
-- **Anthropic Claude（付费）**：填入 `ANTHROPIC_API_KEY`，默认 `claude-opus-5-5`，支持视觉模型重新解析，
-  启用服务端 refusal fallback（[agent/llm.py](services/api/app/agent/llm.py)）。
-
-两者都配置时默认用 NVIDIA（`LLM_PROVIDER` 可改）。
-
-**用量保护**：每次模型请求都记入 `llm_calls` 表。默认每分钟最多 20 次、每天最多 300 次、每个案件最多 12 轮
-（NVIDIA 免费层据报道约为每分钟 40 次、每天 1 万次）；收到 429 时不重试，超时或 5xx 等待 8 秒后重试一次（超时 300 秒）。用量记在独立的 `var/llm_usage.db`，应用和评测共用同一上限。达到任一上限时停止调用模型，
-由规则工作流完成该案件。侧边栏显示今日请求数。
-
-无论哪个模型调查，结论都由确定性的 [reconcile.py](services/api/app/reconcile.py) 在最后重新计算：模型可以影响调查过程，
-不能直接决定“已核实/存在差异/信息不足”，也不能自行确认匹配或单位换算（只有用户能确认事实）。
-
-## 工作区能做什么
-
-- **材料**：上传或补交修订版；按内容哈希建版本，旧版本保留为历史；格式与魔数校验，拒绝宏文件。
-- **解析与证据**：PDF 文本层（页、字符区间）、XLSX（工作表、单元格、公式与缓存值分开）、图片 OCR（逐词边框与置信度）。
-  证据抽屉中直接高亮原文位置。
-- **核对**：SKU/目录别名匹配（模糊相似只给候选）、单位换算（只认目录、文档或人工确认）、单价、数量、行金额、小计、
-  覆盖（缺送/多送/未报价）、重复行、单号引用。全部使用 Decimal。
-- **澄清**：箱规未知、模糊品名等问题生成待确认卡片；回答可限于本案件或保存为供应商范围事实，后续案件自动复用；可撤销。
-- **版本与批准**：每次输入变化生成新的结果版本并显示变化项；批准绑定输入哈希，材料或事实变化后旧批准自动失效。
-  有未解决项时必须显式勾选“保留为未解决项”才能批准。
-- **导出**：CSV / XLSX / JSON（含证据索引、批准信息与保留问题），幂等键防重复，写入后回读验证 13 项一致性。
-- **工作量面板**：本组织的待处理案件、无需人工即得出结论的比例（与依赖人工确认、仍待补充的商品并列显示）、
-  处理用时 P50/P90、人工修正、差异与待确认问题类型、模型调查的兜底次数。
-- **轨迹与恢复**：每次工具调用、模型轮次、状态转换都有记录；worker 或服务中断后任务自动重新排队，从检查点继续（已解析材料不重解析、不重复建记录）。
-
-## 目录
+## Repository layout
 
 ```
-apps/web/              React + TypeScript + Vite 工作区
-services/api/app/      FastAPI 服务
-  parsing/             pdf.py, xlsx.py, image.py（Tesseract）, table.py（共用表格重建）
-  reconcile.py         确定性核对引擎
-  services.py          案件、版本、事实、结果版本、澄清、批准
-  agent/               tools.py（工具与服务端约束）, runner.py（编排/规则工作流）, llm.py（Claude 循环与视觉解析）
-  exporter.py          导出与 verify_delivery
-  auth.py              账号、密码哈希、登录会话
-  jobs.py, worker.py   数据库任务队列与独立 worker
-  cli.py               管理命令（建号、列出用户）
-services/api/migrations/  Alembic 数据库迁移
-deploy/                本地 PostgreSQL（docker compose）
-packages/rules/        采购规则包（版本化）
-data/catalog/          供应商商品目录
-data/sample_batches/   Agent 可见的样例材料（由 scripts/generate_samples.py 生成）
-evals/cases/           标准答案（Agent 不可见）
-evals/graders/         独立 grader
+researchbridge/            the package
+  tests/                   unit tests (synthetic data)
+  evals/                   labelled synthetic case sets
+docs/researchbridge/       DEVLOG.md, EVALUATION.md
+pyproject.toml             package metadata and dependencies
+.env.example               optional model endpoint settings
 ```
 
-## 测试与评测
+## License
 
-```bash
-services/api/.venv/bin/python -m pytest services/api/tests -q
-```
-
-同一套测试也可以在 PostgreSQL 上跑（会清空该库的 schema，只用测试库）：
-
-```bash
-TEST_DATABASE_URL=postgresql+psycopg://recordbridge:recordbridge-dev@localhost:5433/recordbridge_test services/api/.venv/bin/python -m pytest services/api/tests -q
-```
-
-```bash
-services/api/.venv/bin/python evals/graders/grade.py
-```
-
-grader 用每个批次预设的“有来源答案”回答澄清，比较最终差异、商品状态与案件状态，并把逐批原始结果写到
-`experiments/results/`。加 `--mode nvidia`（免费层，受上述上限保护）或 `--mode claude`（付费）用模型跑同一批次。
-
-当前（规则工作流，8 个合成开发批次）：8/8 批次成功，差异 precision 1.0 / recall 1.0，关键漏错 0，包括修订版送货单后的重新核对。
-批次覆盖：完全一致、单价差异、部分交付与修订版、箱规未知、金额错误、公式无缓存、模糊品名、计划外商品、文档伪指令、
-重复行、超量送货、漏送、未报价、SKU 与品名冲突、引用旧单号、无文本层扫描件。
-样本很小、与开发同源（批次和标准答案由同一人设计），不能外推。生成脚本输出逐字节可复现。
-
-NVIDIA `deepseek-ai/deepseek-v4.1-flash`（2026-10-31，免费层）：所有运行的最终结果都正确（8/8 批次，差异 precision/recall 1.0，
-关键漏错 0）——结论由确定性代码判定，模型失败时由规则工作流完成，所以这说明的是安全性，不是模型能力。模型本身的表现：
-
-- 能独立完成调查：读取证据、查目录、为模糊品名写出具体澄清问题、识别并忽略文档伪指令、写出准确的总结和供应商草稿。
-- 免费接口慢且不稳定：成功请求平均约 48 秒、最长约 240 秒；累计 125 次请求中 7 次超时、6 次 HTTP 500，没有触发 429。
-  首轮完整评测 11 次运行中 5 次因此中途回退规则工作流。
-- 观察到的模型问题及处理：在 12 轮内反复做近似检索而不结束（加入剩余轮数提示后，B02 两次运行都由模型完成）；
-  推理耗尽输出上限导致无工具调用（截断后提示其直接调用工具，输出上限提高到 8192）。
-- 用量：125 次请求，约 55 万输入 / 9 万输出 token，均在免费层内。
-
-### 评测集 v1 与消融实验
-
-40 个合成批次、4 个供应商/版式族，按族划分 dev 20 / val 8 / test 12（test 族在开发中未出现）。
-B0 单次模型 4/36、B1 加目录与规则 9/36（另有 3 次关键漏错）、B2 固定工作流 12/12、B3 自适应 Agent 12/12（test，澄清前）。
-完整报告、方法与局限见 [docs/experiments/ablation-v1.md](docs/experiments/ablation-v1.md)。
-
-```bash
-services/api/.venv/bin/python evals/graders/grade.py --set v1 --split dev
-```
-
-重新生成样例：
-
-```bash
-services/api/.venv/bin/python scripts/generate_samples.py
-```
-
-## 当前限制
-
-- 组织内没有更细的角色权限（管理员和成员权限相同），没有邀请成员的界面（可用命令行在已有组织里建号）。
-- 检索是 BM25 风格关键词检索，未使用向量库（PostgreSQL 镜像已带 pgvector，尚未使用）。
-- 解析器只针对清晰的数字 PDF、扫描件、标准表头的 XLSX 和清晰图片验证过；表头不标准或多页表格的布局尚未覆盖。
-- 单一币种（AUD），不计算税费、折扣、运费（规则包未声明）。
-- 两个模型适配器的请求格式、工具调度、错误参数、限流/额度回退和服务端约束由脚本化假客户端测试覆盖
-  （`tests/test_claude_loop.py`、`tests/test_nvidia_loop.py`）；Claude 尚未用真实 key 跑过评测。
-- 多个 API 进程同时为同一案件发起运行时，"同一案件只有一个运行"的检查只在单个 API 进程内可靠。
+MIT. See [LICENSE](LICENSE).

@@ -1,1021 +1,1549 @@
-# ResearchBridge 研发记录
+# ResearchBridge development log
 
-## 2026-11-03 · Phase 0 审查与 Phase 1 最小纵向切片
+## 2026-11-03 · Phase 0 audit and the Phase 1 vertical slice
 
-### 做了什么
+### What was done
 
-- Phase 0：审查 RecordBridge 全部模块，输出 `MIGRATION_AUDIT.md`（reuse / adapt / replace / defer）。
-  打本地标签 `recordbridge-v0.2` 作为快照；旧代码（`services/api`、`apps/web`）保持不动。
-- Phase 1：新建 `researchbridge/` 包，实现一条“报告主张 → 运行 → 证据 → 发现 → 报告”的确定性链路，
-  命令行入口 `python -m researchbridge`。不调用任何外部模型；研究目录只读。
-- 从旧代码沿用的思路（重写而非 import）：内容哈希、确定性判定、未知不等于通过、结论必须带证据、
-  输入指纹绑定结果、人工裁定记录、报告回读验证、工具执行轨迹。
+- Phase 0: audited every module of the predecessor product and produced a migration audit (reuse / adapt / replace /
+  defer). A local tag was taken as a snapshot; the old code was left untouched.
+- Phase 1: created the `researchbridge/` package with a deterministic chain "report claim → run → evidence →
+  finding → report", entry point `python -m researchbridge`. No external model is called and the research directory
+  is read-only.
+- Ideas carried over from the old code (rewritten, not imported): content hashing, deterministic decisions, unknown
+  is not a pass, every conclusion carries evidence, results bound to an input fingerprint, recorded human decisions,
+  read-back verification of the report, a trace of tool executions.
 
-### 实际执行的命令与结果
-
-```bash
-services/api/.venv/bin/python -m pytest researchbridge/tests -q   # 14 passed
-services/api/.venv/bin/python -m researchbridge check ~/Documents/tmp/9444/epoch_search_without_weights/epoch_search
-```
-
-真实目录（NCBI Disease / Qwen3 五轮实验，不含权重的打包版）：356 个文件，19 个运行（15 个评估、4 个训练），
-从 `README.md`、`最终汇总.md`、`逐轮验证报告.md` 抽取 145 条主张，生成 150 条发现：
-已验证 147、证据不足 3、存在冲突 0、尚未检查 0；同样输入重复运行，报告逐字节相同。
-
-值得记录的发现（均来自工具结果，见 `var/researchbridge/epoch_search-*/report.md`）：
-
-1. 报告中的 P/R/F1、TP/FP/FN、JSON 失败数与对应评估目录的 `metrics.json` 一致，且可由 `predictions.jsonl`
-   的逐篇计数重算得到；三个比例的最佳轮次按记录的规则（最高 F1、同分取较早）重新选择后与报告一致。
-   这说明报告与开发集评估记录一致，**不代表结果已被复现**，也不涉及 test。
-2. README 第 7 行写“每轮权重及优化器在 checkpoint 目录”，本目录 15 个 checkpoint 都没有权重和优化器文件
-   （本目录是 without_weights 打包版）。最终汇总第 13 行“模型检查点均保留”同理只能部分支持。记为证据不足。
-3. 10 个评估运行的 `config.json` 中 `fraction=0.1` 与 `training_fraction`（0.25/0.5）不同；目录名与
-   `training_fraction` 一致，因此按后者判断。字段含义需要确认（报告中列为“需要你确认”）。
-4. `status.json`、`best_models.json`、`all_epoch_results.json` 里的运行路径是另一台 Windows 机器的绝对路径，
-   工具按目录名对应；逐项数值与原始运行完全一致，引用的 checkpoint 步数与轮次对应。
-
-### 开发中发现并修正的问题
-
-- 抽取：README 中“停止并保留证据”被误识别为“文件保留”主张；真正的位置声明（“每轮权重及优化器：路径”）
-  一开始没有抽到。增加“项目：路径模式”规则，并排除“保留证据”。
-- 判定过宽：checkpoint 目录存在就判为“检查点已保留”。改为同时要求权重文件存在。
-- Windows 路径识别的正则多写了一个反斜杠，导致从未触发；由测试发现并修复。
-
-### 尚未实现 / 已知限制
-
-- 主张抽取只覆盖表格和少量固定句式；其他陈述不会被检查（报告中会列为“尚未检查”）。
-- 运行身份识别依赖目录命名（`train_050`、`eval_050_epoch_5`）和 `config.json` 字段；其他项目结构需要新规则或 `claims.json`。
-- 不支持图像证据、论文 PDF 结构解析、OCR（Phase 3）；不运行任何脚本，“重算”只基于已保存的逐篇计数。
-- 只看单个目录：本目录外单独保存的权重（如同级的 `qwen_*pct_epoch_*`）不会被发现，除非扫描上一级目录。
-- 状态存储用 JSON 文件，没有 SQLite 索引；没有 Web 界面。
-
-### 下一步（最小任务）
-
-1. 扫描上一级目录 `~/Documents/tmp/9444`，让“权重已单独保存”的主张能被核实。
-2. 用户确认 `fraction` 字段含义后，用 `decide --ack` 记录。
-3. 在 Regional Style Transfer 项目上试运行 `scan`，记录哪些结构无法识别，作为规则扩展的依据。
-4. Phase 2 前，建立人工标注的小型案例集（字段抽取、匹配、冲突 P/R、错误肯定率），作为 Agent 对照的基线。
-
-## 2026-11-03（续）· Phase 1 加固：多包目录、权重哈希、哈希清单、第二个项目诊断
-
-### 做了什么
-
-- **从上一级目录扫描**：`check ~/Documents/tmp/9444` 现在能自动找到报告（项目根目录及直接包含运行目录的文件夹中的 .md），
-  报告里的相对路径模式按报告所在目录解析，汇总文件中的运行按目录名对应。
-- **选定权重核对**：识别记录了 `checkpoint` 与 `weight_sha256` 的文件（如 `selection_info.json`），按需计算权重文件哈希，
-  并关联到训练检查点和该轮评估的 F1；同名 zip 只比较成员名和大小。哈希先于主张检查计算，
-  “检查点均保留”类主张会计入单独保存且哈希一致的权重。
-- **打包说明**：权重/优化器缺失时，引用包内说明文件中“已排除”的原句作为证据。
-- **哈希清单**：支持 JSON 清单（路径 + sha256）和 `sha256sum` 格式文本清单；条目按清单目录或项目根目录解析。
-  不带日期的清单出现不一致记为冲突；带日期或 release 标记的清单视为快照，不一致记为证据不足（当前文件已不是那个版本）。
-- 忽略 `.DS_Store` 等系统文件；默认不从 AGENTS / CLAUDE / CODEX / *TASK* 等说明文件抽取主张；
-  “保留”类主张要求列出至少两类产物或写明“均/都保留”。
-
-### 实际执行的命令与结果
+### Commands actually run and their results
 
 ```bash
-services/api/.venv/bin/python -m pytest researchbridge/tests -q          # 19 passed
-services/api/.venv/bin/python -m pytest services/api/tests -q            # 42 passed（旧代码未改动）
-services/api/.venv/bin/python -m researchbridge check ~/Documents/tmp/9444
-services/api/.venv/bin/python -m researchbridge check ~/Documents/project C
+.venv/bin/python -m pytest researchbridge/tests -q   # 14 passed
+.venv/bin/python -m researchbridge check <project-dir>
 ```
 
-- NER 上一级目录：已验证 150、证据不足 3、冲突 0；718 次工具调用（358 次哈希）；重复运行报告逐字节相同。
-  三个选定适配器的权重哈希与 `selection_info.json` 一致，并对应到训练检查点和该轮 dev F1；
-  `file_manifest.json` 列出的 355 个文件哈希全部一致。README 第 7 行“每轮权重及优化器”仍为证据不足：
-  15 个检查点中只有 3 个（各比例最佳轮次）的权重被单独保存，打包说明写明其余权重与优化器被排除。
-- Regional Style Transfer（诊断性运行，未做针对性规则）：1,198 个文件，**0 个运行被识别**。
-  得到的发现全部来自 6 个哈希清单：`records/FILE_SHA256.txt` 中 6 个文件（如 README.md、decision_log.jsonl）在记录后被修改（冲突）；
-  4 个带日期的发布/修复清单中部分文件已不是快照版本；数据集清单的 42 个文件不在本目录（数据可能在 Colab 或其他位置）。
-  README 状态表中的研究主张（GPU 输出 32/32 哈希一致、单评者盲评、P2 未执行等）被列为“尚未检查”。
+The real directory (a five-round NCBI Disease / Qwen3 experiment, packaged without weights): 356 files, 19 runs
+(15 evaluations, 4 trainings). 145 claims were extracted from its three reports and 150 findings produced:
+147 verified, 3 insufficient evidence, 0 conflicting, 0 not checked. Re-running on the same input produced a
+byte-identical report.
 
-### 从第二个项目得到的结论
+Findings worth recording (all from tool output):
 
-- 运行识别目前依赖 NER 项目的约定（`config.json` / `metrics.json` / `train_*` / `eval_*`），对生成类项目无效：
-  Style Transfer 的证据是图像、逐图 `.png.json` 元数据、盲评目录（R1/R2/R3）、审计和决策日志。
-- 只有示例文件使用 `run_id + status: planned` 格式，没有真实运行清单，因此暂不实现基于清单的运行识别（避免过度设计）。
-- 这些属于转型文档的 Phase 3（多模态与视觉证据），在 Phase 2 之后处理。
+1. The P/R/F1, TP/FP/FN and JSON failure counts in the reports agree with `metrics.json` of the matching evaluation
+   directory and can be recomputed from the per-item counts in `predictions.jsonl`; the best round of the three
+   fractions, re-selected with the recorded rule (highest F1, earliest on a tie), matches the report. This shows the
+   report agrees with the dev-set evaluation records. It does **not** mean the results were reproduced, and it says
+   nothing about the test set.
+2. The README says "per-round weights and optimizer are in the checkpoint directory", but none of the 15 checkpoints
+   in this directory holds weights or optimizer files (it is the without-weights package). "All model checkpoints are
+   retained" in the final summary is likewise only partly supported. Recorded as insufficient evidence.
+3. In 10 evaluation runs, `fraction=0.1` in `config.json` differs from `training_fraction` (0.25/0.5); the directory
+   name agrees with `training_fraction`, so the latter is used. The meaning of the field needs confirmation (listed
+   under "needs your confirmation" in the report).
+4. The run paths in `status.json`, `best_models.json` and `all_epoch_results.json` are absolute paths from another
+   Windows machine; the tool matches them by directory name. Every value agrees with the raw runs, and the cited
+   checkpoint steps correspond to the rounds.
 
-### 下一步
+### Problems found and fixed during development
 
-1. （等待用户）确认 NER 评估配置中 `fraction` 字段的含义，用 `decide --ack F154 --note ...` 记录。
-2. 建立人工标注的小型案例集，作为 Phase 2 Agent 与规则基线对照的评测（字段抽取、运行匹配、冲突 P/R、错误肯定率）。
-3. Phase 2：在确定性工具之上加入有边界的调查 Agent（复用旧的模型适配器与用量保护），先从“主张无法自动关联运行时提出候选与问题”做起。
+- Extraction: "stop and retain evidence" in the README was misread as a file-retention claim, while the real location
+  statement ("per-round weights and optimizer: path") was not extracted at first. Added an "item: path pattern" rule
+  and excluded "retain evidence".
+- Too permissive: a checkpoint directory existing was enough to call the checkpoints retained. Now weight files must
+  exist as well.
+- The Windows path regex had one backslash too many and therefore never fired; a test found it.
 
-## 2026-11-03（续）· 稳定键与人工裁定
+### Not implemented / known limits
 
-- 问题：裁定原来按位置编号（C012、F154）保存。同一发现在实验目录与上一级目录扫描中编号不同（F150 / F154），
-  报告新增一行后编号也会整体移动，旧裁定会落到错误的条目上。
-- 改为内容派生的稳定键：主张键 = 类型 + 文件 + 原句 + 指标 + 上下文；发现键 = 检查类型 + 主张键（或项目级检查的对象）。
-  `decide` 仍接受可见编号，内部换算为稳定键保存；新增回归测试：在报告前插入一行后，裁定仍作用于同一主张。
-- 人工裁定可附带 `--status`。改动会写进该发现的事实（“状态由 A 改为 B，依据人工裁定”）和报告的“人工裁定”一节，不会静默生效。
-- 已记录用户确认：NER 评估配置中的 `fraction=0.1` 是 `--fraction` 的默认值经 `vars(args)` 写入，评估不使用；
-  依据为 `code/epoch_runner.py` 第 265、266、311 行与 `code/epoch_workflow.py` 第 134 行。两个扫描范围中该项均为“已验证（人工裁定）”。
-- 结果：实验目录 已验证 147 / 证据不足 2；上一级目录 已验证 151 / 证据不足 2；冲突 0，无待确认项。测试 20 个通过。
-- 用户说明：9444 是测试数据，可以修改；Regional Style Transfer 不得修改；下一步用 project A（已完成但结论失败的研究）作为新的测试对象。
+- Claim extraction covers tables and a small number of fixed sentence patterns; other statements are not checked
+  (they appear as "not checked" in the report).
+- Run identity depends on directory naming (`train_050`, `eval_050_epoch_5`) and `config.json` fields; other project
+  structures need new rules or a `claims.json`.
+- No image evidence, no structural parsing of paper PDFs, no OCR (Phase 3). No script is executed: "recomputation"
+  is based only on the saved per-item counts.
+- Only one directory is looked at: weights stored separately outside it are not discovered unless the parent
+  directory is scanned.
+- State is stored in JSON files, with no SQLite index and no web interface.
 
-## 2026-11-04 · 通用表格核验与变异测试（project A）
+### Next steps (smallest tasks)
 
-把 project A（已完成、结论失败的研究；18,456 个文件）作为第三个测试对象。之前的规则依赖 NER 项目的目录约定，对它几乎无效，
-因此不再为它单独写规则，而是做通用机制：表格每个数字单元格都是主张，来源由多行一致推断。
+1. Scan the parent directory so that "weights are stored separately" claims can be verified.
+2. Once the user confirms the meaning of the `fraction` field, record it with `decide --ack`.
+3. Run `scan` on project C, record which structures cannot be recognised, and use that as
+   the basis for extending the rules.
+4. Before Phase 2, build a small hand-labelled case set (field extraction, matching, conflict P/R, false positive
+   rate) as the baseline the agent has to beat.
 
-### 机制
+## 2026-11-03 (continued) · Phase 1 hardening: multi-package directories, weight hashes, hash manifests, a second project diagnosis
 
-见 `researchbridge/README.md`“通用表格核验”。关键原则：只有数值相同不算证据，必须同时匹配行标签，且一列的映射要由过半的行共同决定。
+### What was done
 
-### 真实数据暴露的问题（每条都有回归测试）
+- **Scanning from a parent directory**: `check <parent-dir>` now finds the reports automatically (every `.md` at a
+  project root and in folders that directly contain run directories). Relative path patterns in a report are resolved
+  against the report's own folder, and runs in summary files are matched by directory name.
+- **Selected-weight verification**: files that record a `checkpoint` and a `weight_sha256` (such as
+  `selection_info.json`) are recognised, the hash of the weight file is computed when needed, and the result is linked
+  to the training checkpoint and to that round's evaluation F1; a zip with the same name is compared by member names
+  and sizes only. Hashes are computed before claim checks, so "all checkpoints are retained" claims also count
+  weights that are stored separately and hash-consistent.
+- **Packaging notes**: when weights or the optimizer are missing, the sentence in the package's own note saying they
+  were excluded is cited as evidence.
+- **Hash manifests**: JSON manifests (path + sha256) and `sha256sum`-format text manifests are supported; entries are
+  resolved against the manifest directory or the project root. An inconsistency in a manifest without a date is a
+  conflict; a manifest with a date or a release marker is treated as a snapshot, and an inconsistency there is
+  insufficient evidence (the current file is no longer that version).
+- System files such as `.DS_Store` are ignored; claims are not extracted from instruction files such as AGENTS /
+  CLAUDE / CODEX / *TASK*; a "retained" claim must list at least two kinds of artefact or say "all retained".
 
-- 单词行标签被路径词扣分扣到 0：`edge` 匹配 1 分，`signals/raw/test/correlation` 扣掉 1 分，被过滤；多词行标签却能通过。行标签门槛改为“是否命中”，分数只用于排序。
-- 投票只算最高分时，恰好舍入相同的单种子记录压过聚合记录：评审反馈的 8 个单元格其实对应 `ensemble`，全部一致。改为所有命中标签的位置都投票。
-- `history/*/epoch` 包含每一轮，任何轮次都能“匹配”，与 `selected_epoch` 打平。平局时优先每行只有一个值的字段。
-- 条件用严格交集时，一行错误会把条件（`budget=0.5`）整个抹掉，错误单元格只落到“证据不足”。改为多数决定，错误才能显示为冲突。这是写测试时发现的。
-- 驼峰拆词把 `StyTr2` 拆成 `sty`、`tr2`；括号中的角色说明（“(primary)”）被当作行标签。均已修正。
+### Commands actually run and their results
 
-### 变异测试（project A，204 个表格单元格，基线已验证 189）
+```bash
+.venv/bin/python -m pytest researchbridge/tests -q    # 19 passed
+.venv/bin/python -m researchbridge check <ner-parent-dir>
+.venv/bin/python -m researchbridge check <project-dir>
+```
 
-| 注入错误 | 判为冲突 | 证据不足 | 仍判已验证 |
+- NER parent directory: 150 verified, 3 insufficient evidence, 0 conflicts; 718 tool calls (358 of them hashes);
+  repeated runs gave byte-identical reports. The weight hashes of the three selected adapters agree with
+  `selection_info.json` and map to the training checkpoint and that round's dev F1; all 355 file hashes listed in
+  `file_manifest.json` agree. "Per-round weights and optimizer" in the README is still insufficient evidence: only 3
+  of the 15 checkpoints (the best round of each fraction) have their weights stored separately, and the packaging note
+  states that the remaining weights and the optimizer were excluded.
+- Project C (a diagnostic run, no rules written for it): 1,198 files, **0 runs recognised**. Every
+  finding came from 6 hash manifests: 6 files in `records/FILE_SHA256.txt` (README.md, decision_log.jsonl, …) were
+  modified after they were recorded (conflict); some files in 4 dated release/fix manifests are no longer the snapshot
+  version; 42 files of the dataset manifest are not in this directory (the data may live in Colab or elsewhere). The
+  research claims in the README status table (32/32 GPU output hashes agree, single-rater blind review, P2 not run, …)
+  were listed as "not checked".
+
+### Conclusions from the second project
+
+- Run recognition currently depends on the NER project's conventions (`config.json` / `metrics.json` / `train_*` /
+  `eval_*`) and does nothing for generative projects: the evidence is images, per-image `.png.json`
+  metadata, blind-review directories (R1/R2/R3), audit and decision logs.
+- Only the example files use the `run_id + status: planned` format and there is no real run manifest, so
+  manifest-based run recognition is deliberately not implemented (avoid over-design).
+- This belongs to Phase 3 (multimodal and visual evidence) and comes after Phase 2.
+
+### Next steps
+
+1. (Waiting for the user) confirm the meaning of `fraction` in the NER evaluation config and record it with
+   `decide --ack`.
+2. Build the small hand-labelled case set used to compare the Phase 2 agent with the rule baseline (field extraction,
+   run matching, conflict P/R, false positive rate).
+3. Phase 2: add a bounded investigation agent on top of the deterministic tools (reusing the old model adapter and
+   usage protection), starting with "propose candidates and questions when a claim cannot be linked automatically".
+
+## 2026-11-03 (continued) · Stable keys and human decisions
+
+- Problem: decisions were stored against positional numbers (C012, F154). The same finding gets different numbers
+  when scanning the experiment directory and the parent directory (F150 / F154), and adding a line to the report
+  shifts every number, so old decisions land on the wrong item.
+- Changed to content-derived stable keys: claim key = type + file + original sentence + metric + context; finding key
+  = check type + claim key (or the object of a project-level check). `decide` still accepts the visible number and
+  converts it internally; a regression test inserts a line before the report and checks that the decision still
+  applies to the same claim.
+- A human decision may carry `--status`. The change is written into the finding's facts ("status changed from A to B
+  by human decision") and into the "Human decisions" section of the report; it never takes effect silently.
+- Recorded user confirmation: `fraction=0.1` in the NER evaluation config is the default of `--fraction` written
+  through `vars(args)` and is not used by the evaluation; the basis is `code/epoch_runner.py` lines 265, 266, 311 and
+  `code/epoch_workflow.py` line 134. In both scan scopes the item is now "verified (human decision)".
+- Result: experiment directory 147 verified / 2 insufficient; parent directory 151 verified / 2 insufficient; 0
+  conflicts, nothing left to confirm. 20 tests pass.
+- User note: the NER data is test data and may be modified; project C must not be modified;
+  the next test subject is project A (a finished study whose conclusion failed).
+
+## 2026-11-04 · Generic table verification and mutation testing (project A)
+
+project A (a finished study with a failed conclusion; 18,456 files) became the third test subject. The earlier rules
+depended on the NER directory conventions and did almost nothing for it, so instead of writing rules for it, a generic
+mechanism was built: every numeric table cell is a claim, and its source is inferred from agreement across rows.
+
+### Mechanism
+
+See "Generic table verification" in the README. The key principle: an equal number is not evidence, the row label must
+match as well, and the mapping of a column must be decided by more than half of the rows together.
+
+### Problems exposed by real data (each has a regression test)
+
+- A single-word row label was scored down to 0 by path words: `edge` scored 1, `signals/raw/test/correlation`
+  subtracted 1, and the label was filtered out, while multi-word labels passed. The row-label gate became "did it hit
+  at all", with the score used only for ranking.
+- When only the best-scoring location voted, a single-seed record that happened to round the same beat the aggregated
+  record: the 8 cells of reviewer feedback actually belong to `ensemble` and all agree. Now every location that hits
+  the label votes.
+- `history/*/epoch` contains every round, so any round "matches" and ties with `selected_epoch`. On a tie, prefer the
+  field that has exactly one value per row.
+- With a strict intersection for conditions, one wrong row erased the whole condition (`budget=0.5`) and the wrong
+  cell only became "insufficient evidence". Changed to a majority decision, so the error can show up as a conflict.
+  Found while writing a test.
+- Camel-case splitting turned `StyTr2` into `sty` and `tr2`; a role note in parentheses ("(primary)") was taken as a
+  row label. Both fixed.
+
+### Mutation testing (project A, 204 table cells, 189 verified at baseline)
+
+| Injected error | Called conflicting | Insufficient evidence | Still called verified |
 |---|---:|---:|---:|
-| 末位改动 | 180 | 9 | 0 |
+| Last-digit change | 180 | 9 | 0 |
 | +10% | 180 | 9 | 0 |
-| 抄其他行的值 | 179 | 10 | 0 |
-| 数字对调 | 156 | 8 | 0 |
-| 整列伪造 | 0 | 190 | 0 |
-| 结果文件被改 | 173 | 4 | 0 |
-| **合计 1,098** | **868** | **230** | **0** |
+| Value copied from another row | 179 | 10 | 0 |
+| Digit transposition | 156 | 8 | 0 |
+| Whole column faked | 0 | 190 | 0 |
+| Result file tampered with | 173 | 4 | 0 |
+| **Total 1,098** | **868** | **230** | **0** |
 
-第一轮逃逸 143 个，其中 142 个来自“结果文件被改”：同一结果同时存在 `summary.json` 和 `main.csv`，改掉一份后映射直接转到另一份。由此增加了“多处记录不一致算冲突”。
-另 1 个是把单元格改成 `0.00` 后，两个 0 形成了 2/8 行的映射，由此增加了“过半”和“0 不投票”。
+The first round had 143 escapes, 142 of them from "result file tampered with": the same result existed as both
+`summary.json` and `main.csv`, and after one was changed the mapping simply moved to the other. That produced the rule
+"records that disagree in several places are a conflict". The remaining escape was a cell changed to `0.00`, where
+the two zeros formed a mapping from 2 of 8 rows; that produced "more than half" and "0 does not vote".
 
-**这个 0 不能读成泛化结果：** 规则是在同一个项目上调出来的，属于样本内结果；错误类型也只有这几种。
-整列互换的 104 个单元格中 92 个仍判已验证，这是已记录的局限，不计入逃逸。
+**This 0 must not be read as a generalisation result:** the rules were tuned on this very project, so it is an
+in-sample result, and only these error kinds were tried. Of the 104 cells in a whole-column swap, 92 were still called
+verified; that is a documented limit and is not counted as an escape.
 
-### 真实结果
+### Real results
 
-- project A：裁定前已验证 192，证据不足 16，冲突 1，待确认 1（本阶段开始时待确认 24 项）；记录下述裁定后为已验证 193，证据不足 16，冲突 0，待确认 0。
-- 裁定前已验证的 192 项 = 表格单元格 189 + 哈希清单 3。
-- 证据不足的 16 项 = 非结果表格的 14 个单元格（设计示例 9、命令行默认值 4、硬件信息 1；报告中按表格汇总，JSON 保留逐格结果）+ 2 个 `seed=42` 主张（运行发现在这个项目中没有找到运行记录）。
-- 新规则发现的 1 项冲突：B8 的 VGG 内容距离，`sample-results.json` 为 1.50807，`runs/sample-evaluation/evaluation.json` 为 1.50706。
-  人工核对：两者是相隔 6 分钟的不同次运行（run id 不同，187 个数值字段不同，其中包括耗时字段），画笔最低预算在两次之间从 1.0% 变为 1.3%；报告与较新的一次相符。
-  所以这很可能不是报告错误，但项目里确实有两份不同的记录。用户确认报告依据是较新的 sample-final 运行，已用 `decide --ack --status verified` 记录；报告的事实和“人工裁定”一节都会注明这项改动。
-- NER 上一级目录 已验证 151 / 证据不足 2，实验目录 已验证 147 / 证据不足 2，均无变化。
-- 同样输入两次 `check`，报告字节一致；`verify-report` 通过。
+- project A: before decisions 192 verified, 16 insufficient evidence, 1 conflict, 1 to confirm (24 items were
+  pending when this stage began); after recording the decisions below, 193 verified, 16 insufficient, 0 conflicts,
+  0 pending.
+- The 192 verified before decisions = 189 table cells + 3 hash manifests.
+- The 16 insufficient = 14 cells of tables that are not result tables (9 design examples, 4 command-line defaults,
+  1 hardware note; the report summarises them per table and the JSON keeps the per-cell results) + 2 `seed=42` claims
+  (run discovery found no run records in this project).
+- The 1 conflict found by the new rules: the VGG content distance of B8 is 1.50807 in `sample-results.json` and
+  1.50706 in `runs/sample-evaluation/evaluation.json`. Checked by hand: these are two different runs 6 minutes apart
+  (different run ids, 187 numeric fields differ including timing fields), and the minimum brush budget changed from
+  1.0% to 1.3% between them; the report agrees with the newer one. So this is probably not a report error, but the
+  project really does hold two different records. The user confirmed the report is based on the newer sample-final
+  run, which was recorded with `decide --ack --status verified`; the report's facts and its "Human decisions" section
+  both note the change.
+- NER parent directory 151 verified / 2 insufficient, experiment directory 147 verified / 2 insufficient, unchanged.
+- Two `check` runs on the same input gave byte-identical reports; `verify-report` passed.
 
-### 没有验证的部分
+### What was not verified
 
-- **表格逻辑只在一个真实项目和合成数据上跑过。** 留作样本外检验的 Regional Style（只读，运行前后 1,241 个文件未变）和 biomedical-ner 的默认报告中都没有表格单元格，等于没有测试到。
-- 列映射只人工抽查过：上一轮逐一核对了 24 个；本轮新增的映射只看了 t18、t20、t24，以及 t15 的派生列。
-- 错误肯定率目前只有变异测试这一个来源，没有人工标注的答案集。
-- 这个项目里只核对了表格和哈希清单：报告正文的结论性陈述没有被抽取，运行发现也不适用于它的目录结构。“已验证 192”不代表研究结论被验证。
+- **The table logic has only run on one real project plus synthetic data.** project C kept for
+  out-of-sample checking (read-only, 1,241 files unchanged before and after) and the default report of the
+  biomedical NER project contain no table cells, so nothing was actually tested there.
+- Column mappings were only spot-checked by hand: 24 were checked one by one in the previous round; of the new
+  mappings only t18, t20, t24 and the derived column of t15 were looked at.
+- The false positive rate currently comes only from mutation testing; there is no hand-labelled answer set.
+- Only tables and hash manifests were checked in this project: conclusive statements in the report body were not
+  extracted, and run discovery does not apply to its directory structure. "192 verified" does not mean the research
+  conclusions were verified.
 
-### 下一步
+### Next steps
 
-1. 建立人工标注的案例集，最好包含另一个带结果表格的项目，先测样本外的错误肯定率。
-2. Phase 2：有边界的调查 Agent，首先处理规则做不到的事：核对列标题的含义（整列互换）、判断两处记录是副本还是不同次运行。
+1. Build a hand-labelled case set, ideally including another project with result tables, and measure the out-of-sample
+   false positive rate first.
+2. Phase 2: a bounded investigation agent, starting with what the rules cannot do: check the meaning of column headers
+   (whole-column swaps) and decide whether two records are copies or different runs.
 
-## 2026-11-04（续）· 案例集与基线评测
+## 2026-11-04 (continued) · Case set and baseline evaluation
 
-上一节的结论是“零逃逸只是样本内结果”。这一节做了样本外测量，结果比预期差得多。
+The previous section concluded that "zero escapes" was an in-sample result. This section measured out of sample, and
+the result was far worse than expected.
 
-### 做了什么
+### What was done
 
-- `researchbridge/evaluate.py`：按转型文档第七节的指标打分，系统以函数形式接入，Phase 2 的 Agent 由同一段代码打分。
-- 案例集 420 条：合成 113 条（25 个场景，入库）、真实留出 242 条、真实 dev 65 条（后两者不入库）。
-- 真实留出来自 Regional Style 中未用于调规则的三张表，真实标注全部来自对源文件的直接查找：
-  PDF 第 4 页 Table I 24 格、PDF 附录 F 64 格（按位置确认）、盲评报告与同目录 CSV 128 格。人工核对未发现真实差异，所以另外用内存覆盖植入了 26 个错误作为负例。
-- 本阶段**没有改任何规则**，否则基线就失去对照意义。
+- `researchbridge/evaluate.py`: scores according to the metrics of the transition document; the system is plugged in
+  as a function, so the Phase 2 agent is scored by the same code.
+- Case set of 420 rows: 113 synthetic (25 scenarios, committed), 242 real held-out, 65 real dev (the latter two are
+  not committed).
+- The real held-out rows come from three tables of project C that were never used to tune rules, and
+  every real label comes from looking directly at the source files: 24 cells of Table I on page 4 of the PDF, 64 cells
+  of PDF appendix F (confirmed by position), 128 cells of the blind-review report and the CSV next to it. Manual
+  checking found no real differences, so 26 errors were planted with in-memory overlays as negatives.
+- **No rule was changed in this stage**, otherwise the baseline would lose its meaning as a comparison.
 
-### 结果（详见 `docs/researchbridge/EVALUATION.md`）
+### Results (details in `docs/researchbridge/EVALUATION.md`)
 
 | | real/dev | real/heldout | synthetic |
 |---|---:|---:|---:|
-| 状态正确率 | 100.0% | **0.0%** | 50.4% |
-| 错报冲突 | 0 | **32** | 0 |
-| 错误肯定 | 0 / 11 | 0 / 26 | 22 / 39 |
+| Status accuracy | 100.0% | **0.0%** | 50.4% |
+| False conflicts | 0 | **32** | 0 |
+| False positives | 0 / 11 | 0 / 26 | 22 / 39 |
 
-- 真实留出的 216 格里，工具一格都没有判对，96 格证据不足、32 格错报冲突、其余是没抽取或没有查 PDF。这是过拟合的直接证据。
-- 错报冲突的根源正是上一阶段为了堵住变异测试而加的“多处记录”规则：评分 `3` 没有小数位，`seam_ratio = 3.3715` 也算“舍入后相等”，于是一个无关字段在 32 行里有 31 行“一致”，被当成同一列的另一份记录。
-  **这条规则通过了 1,098 个注入错误的测试，却在第一个新项目上造成 32 个错报。** 变异测试只能证明能抓住错误，不能证明不会错报。
-- 22 个错误肯定中有 19 个需要理解文字含义（表头写测试集但数值来自验证集、同名字段是别的量、两列互换、评分属于另一位评审人），规则确实做不到。这部分是 Phase 2 的合理目标。
+- Of the 216 held-out cells, the tool got not a single one right: 96 insufficient evidence, 32 false conflicts, the
+  rest not extracted or the PDF not read. This is direct evidence of overfitting.
+- The false conflicts come from exactly the "several records" rule added in the previous stage to stop mutation
+  escapes: the score `3` has no decimals, and `seam_ratio = 3.3715` also counts as "equal after rounding", so an
+  unrelated field "agreed" in 31 of 32 rows and was taken as another record of the same column.
+  **That rule passed a test of 1,098 injected errors and produced 32 false positives on the first new project.**
+  Mutation testing can only show that errors are caught, not that nothing is falsely reported.
+- 19 of the 22 false positives need an understanding of the text (the header says test set but the numbers come from
+  the validation set, a field with the same name is a different quantity, two columns are swapped, the ratings belong
+  to another reviewer), which rules genuinely cannot do. That part is a reasonable target for Phase 2.
 
-### 读数时的注意事项
+### Caveats when reading the numbers
 
-- 错误肯定率取决于场景组成：合成负例是有意设计的难题，不代表自然发生率。
-- 真实留出只有一个项目三张表，88 格来源是 PDF；实验匹配的 100% 只覆盖 `eval_*` 这一种目录约定。
-- 标注人是 Claude，不是研究者本人，也不独立于规则作者，需要人工抽查。
+- The false positive rate depends on the mix of scenarios: the synthetic negatives are deliberately designed hard
+  cases and do not represent a natural rate.
+- The real held-out set is one project with three tables, 88 cells of which come from a PDF; the 100% on run matching
+  only covers the `eval_*` directory convention.
+- The labeller is Claude, not the researcher, and is not independent of the author of the rules, so spot checks by a
+  human are needed.
 
-### 途中的一次警报
+### An alarm on the way
 
-对比 Regional Style 运行前后的文件清单时发现 3 个文件的修改时间变了，都在 `.fieldnotes/` 下，大小不变。
-所有 6 个 Fieldnotes 项目都在同一秒被改写，包括本次会话没有碰过的项目，所以这是本机 Fieldnotes 工作台的同步，不是本工具写入。排除该目录后 1,234 个文件未变。
-顺带暴露一个小问题：`.fieldnotes/` 被计入输入指纹，同步后如果内容变化，已保存的报告会被判为过期。应加入忽略目录。
+Comparing the file listing of project C before and after the run showed 3 files with changed
+modification times, all under `.fieldnotes/`, with unchanged sizes. All 6 Fieldnotes projects were rewritten in the
+same second, including projects this session never touched, so this was the local Fieldnotes workbench syncing, not
+this tool writing. Excluding that directory, 1,234 files were unchanged. It also exposed a small problem:
+`.fieldnotes/` was counted in the input fingerprint, so a sync that changes content would mark a saved report stale.
+It should be added to the ignored directories.
 
-### 下一步
+### Next steps
 
-1. 修解析和规则缺陷（整数舍入、整数列打平、编号首列、粗体、单元格百分号、`±`、半入偶舍入、`.fieldnotes`），再考虑在 PDF、YAML、日志中查数字。
-   否则 Agent 的提升里会混入本来不需要模型的改进。
-2. 修完后 Regional Style 这三张表就不再是留出集（改标为 dev），需要另一个带结果表格的真实项目做新的留出。
-3. 再进入 Phase 2，从 19 个需要理解文字含义的错误肯定入手，和修复后的基线对比。
+1. Fix the parsing and rule defects (integer rounding, ties in integer columns, a leading index column, bold cells,
+   percent signs in cells, `±`, round-half-even, `.fieldnotes`) before considering looking for numbers in PDFs, YAML
+   and logs. Otherwise the agent's improvement would be mixed with improvements that never needed a model.
+2. After the fixes, those three tables of project C are no longer held out (relabel them dev), and
+   another real project with result tables is needed as the new held-out set.
+3. Then enter Phase 2, starting from the 19 false positives that need an understanding of the text, and compare with
+   the fixed baseline.
 
-## 2026-11-04（续）· 修复确定性缺陷（0.3.0）
+## 2026-11-04 (continued) · Fixing the deterministic defects (0.3.0)
 
-上一节的基线在真实留出数据上是 0%。这一节把不需要模型的缺陷都修了。完整清单见 `docs/researchbridge/EVALUATION.md`。
+The baseline of the previous section scored 0% on the real held-out data. This section fixed every defect that does
+not need a model. The full list is in `docs/researchbridge/EVALUATION.md`.
 
-### 结果
+### Results
 
-| | 0.2.0 | 0.3.0（样本内） |
+| | 0.2.0 | 0.3.0 (in-sample) |
 |---|---:|---:|
-| 原留出的 242 格，状态正确率 | 0.0% | 70.7% |
-| 错报冲突 | 32 | 0 |
-| 错误肯定 | 22 | 7 |
-| 主张抽取召回 | 80.2% | 100.0% |
-| 单项测试 | 52 | 86 |
+| Status accuracy on the 242 former held-out cells | 0.0% | 70.7% |
+| False conflicts | 32 | 0 |
+| False positives | 22 | 7 |
+| Claim extraction recall | 80.2% | 100.0% |
+| Unit tests | 52 | 86 |
 
-原留出的 242 格修完后就不再是留出数据了，所以 70.7% 不代表泛化能力。按规则，所有案例已改标为 dev，**现在没有留出集**。
+Once the 242 former held-out cells are fixed they are no longer held-out data, so 70.7% says nothing about
+generalisation. By the rules, every case was relabelled dev, and **there is now no held-out set**.
 
-### 过程中最值得记住的三件事
+### The three things most worth remembering from the process
 
-1. **评测器和真实回归互相补漏。** 加入文本来源后合成集和留出集分数都上升，但 project A 真实运行从 0 个冲突变成 15 个错报：一段提到多种方法的论文正文被当成“另一处记录”。案例集没发现，因为那些表没有标注。之后补了 84 格标注，并规定自由文本不能反驳结构化结果。
-   只看分数会把这次回退放过去。
-2. **一次测试揭穿了碰巧通过的场景。** `0.72 ± 0.09` 被判已验证，因为第二个种子恰好等于均值，列就映射到了这一个文件，波动范围根本没有检查。合成的均值场景此前也是这样碰巧过的。分数从 0 到 3/3 并不说明实现是对的，是单项测试发现的。
-3. **修复一个错报时差点放过真实问题。** 为了挡住小整数的巧合，第一版把所有整数都排除在“另一处记录”之外，结果 1314 这样的参数量被改后也查不出来。变异测试抓到了，改成 100 以上的整数仍算有信息量。
+1. **The evaluator and real regressions cover each other's blind spots.** Adding text sources raised both the
+   synthetic and the held-out scores, but the real project A run went from 0 conflicts to 15 false positives: a
+   passage of paper body text mentioning several methods was taken as "another record". The case set did not notice,
+   because those tables were not labelled. 84 cells of labels were added afterwards, and free text is now forbidden to
+   contradict a structured result. Looking only at scores would have let this regression through.
+2. **One test exposed a scenario that passed by coincidence.** `0.72 ± 0.09` was called verified because the second
+   seed happened to equal the mean, so the column mapped to that single file and the spread was never checked. The
+   synthetic mean scenario had been passing by coincidence in the same way. A score going from 0 to 3/3 does not show
+   the implementation is right; the unit test found it.
+3. **Fixing a false positive almost let a real problem through.** To block small-integer coincidences, the first
+   version excluded all integers from "another record", so a tampered parameter count such as 1314 was no longer
+   detected either. Mutation testing caught it, and integers from 100 upwards still count as informative.
 
-### 还没有解决的
+### Still unsolved
 
-- PDF 附录图注块 69 格查不到：行名和数值分散在多行。没有误判，只是证据不足。
-- “评分来自另一位评审人”的 7 个错误肯定，确定性规则做不到。
-- 词表以外的列名互换仍查不出来。
-- 变异测试有 8 个没有直接标记，都在派生列；同一行的来源列判为冲突（已逐一确认）。
+- 69 cells of a PDF appendix figure-caption block cannot be found: row names and numbers are spread over several
+  lines. No misjudgement, only insufficient evidence.
+- The 7 false positives of "the ratings come from another reviewer" cannot be handled by deterministic rules.
+- Column-name swaps outside the vocabulary are still undetectable.
+- Mutation testing has 8 unmarked cases, all in derived columns; the source column of the same row is called
+  conflicting (each one confirmed by hand).
 
-### 修正上一节的判断
+### Correcting the previous section's judgement
 
-上一节写“19 个错误肯定需要理解文字含义，这是 Phase 2 的合理目标”。其中 12 个被一个很小的词表解决了，这个判断过于乐观。
-现有案例集留给 Agent 的只有 7 个错误肯定和 69 格图注块。如果直接做 Phase 2，改进空间太小，比较没有意义。
+The previous section said "19 false positives need an understanding of the text, which is a reasonable target for
+Phase 2". 12 of them were solved by a very small vocabulary, so that judgement was too optimistic. What the current
+case set leaves for the agent is only 7 false positives and the 69-cell caption block. Doing Phase 2 right now would
+leave too little room for improvement to make a comparison meaningful.
 
-### 下一步
+### Next steps
 
-1. 用一个未用过的真实项目做新的留出：先写标注，再运行一次，不改规则。这才能说明 0.3.0 的真实水平。
-2. 根据结果决定 Phase 2 的起点。如果新项目上的错误大多又是解析和规则问题，就继续修规则，不急着上 Agent。
+1. Use an unused real project as the new held-out set: write the labels first, run once, change no rules. Only that
+   can show the real level of 0.3.0.
+2. Decide where Phase 2 starts from the result. If most errors on the new project are again parsing and rule problems,
+   keep fixing rules and do not rush to an agent.
 
-## 2026-11-04（续）· 第二次留出测量
+## 2026-11-04 (continued) · Second held-out measurement
 
-修完确定性缺陷后没有留出集了。`Byzantine_Federated` 没有得到读取许可，所以没有打开，改用 project A 中规则从未碰过的表格：补充材料、三份运行报告和 v1 论文表格。先写标注，再运行一次，规则冻结。
+After fixing the deterministic defects there was no held-out set left. Permission to read the federated-learning
+project was not granted, so it was not opened; instead, tables of project A that the rules had never touched were
+used: the supplementary material, three run reports and the v1 paper tables. Labels were written first, then the tool
+was run once with the rules frozen.
 
-### 结果
+### Results
 
-状态正确率 53.1%（392 条），错误肯定 0 / 30，错报冲突 2，证据引用准确率 48.7%。
+Status accuracy 53.1% (392 rows), false positives 0 / 30, false conflicts 2, evidence citation accuracy 48.7%.
 
-表面上错误大多来自一个解析问题：`\begin{tabular}` 与表头写在同一行，164 格全部没有抽取。能读到的表格里，198 格中 195 格判对，13 个植入错误全部判为冲突。
+On the surface most errors come from one parsing problem: `\begin{tabular}` on the same line as the header, so all
+164 cells were not extracted. Among the tables that could be read, 195 of 198 cells were right and all 13 planted
+errors were called conflicting.
 
-### 最重要的发现不在状态里
+### The most important finding is not in the statuses
 
-只看状态会觉得还不错。逐条看引用才发现两个真实问题：
+Looking only at statuses it seems fine. Reading the citations one by one reveals two real problems:
 
-1. **循环论证。** v1 主表的 16 格用论文自己编译出的 PDF 验证。行名和键名对不上时结构化来源凑不够票，就回退到了 PDF 文本，这正是上一节新加的能力。
-   写错的数字会编译进 PDF，然后验证通过。植入错误只改内存中的源文件，所以这个问题从原理上就测不出来。
-2. **引用了别的运行。** `sample-evaluation` 的报告有 34 格引用较新一次运行的结果，因为两次运行 17 行中 16 行相同。状态碰巧是对的，证据是错的。
+1. **Circular reasoning.** 16 cells of the v1 main table were verified against the PDF that the paper itself compiled.
+   When the row names and key names did not match and the structured sources could not gather enough votes, the tool
+   fell back to the PDF text — exactly the capability added in the previous section. A wrong number would be compiled
+   into the PDF and then verify. Planted errors only change the source files in memory, so this problem cannot be
+   detected in principle by that method.
+2. **Cited a different run.** 34 cells of the `sample-evaluation` report cite the results of a newer run, because 16
+   of the 17 rows are identical between the two runs. The status happens to be right and the evidence is wrong.
 
-两者都是“状态对、证据错”。这说明评测不能只看状态，也说明错误肯定率低不代表证据可靠。
+Both are "right status, wrong evidence". This shows that evaluation cannot look only at statuses, and that a low false
+positive rate does not mean the evidence is reliable.
 
-另有 50 格引用了 `sample-results.json`，它是 `sample-final` 这次运行的完整副本，这条标注偏严。标注没有修改，写在这里。
+Another 50 cells cite `sample-results.json`, which is a complete copy of the `sample-final` run; this label is too
+strict. The labels were not changed; it is recorded here.
 
-### 下一步
+### Next steps
 
-把循环论证、报告所在目录优先、同行表头解析、含行名的键名修掉。修完这批表格也要改标为 dev，之后需要一个真正的新项目。
+Fix circular reasoning, preference for the report's own directory, header parsing on the same line, and key names that
+contain the row name. After the fixes this batch of tables is relabelled dev as well, and a genuinely new project is
+needed.
 
-## 2026-11-04（续）· 修复第二次留出发现的缺陷（0.4.0）
+## 2026-11-04 (continued) · Fixing the defects found by the second held-out run (0.4.0)
 
-修了上一节列出的四个缺陷：同行表头解析、循环论证、报告所在目录优先、含行名的键名。
+Fixed the four defects listed in the previous section: header parsing on the same line, circular reasoning,
+preference for the report's own directory, and key names that contain the row name.
 
-### 结果
+### Results
 
-| 这批 392 条的指标 | 0.3.0（留出） | 0.4.0（已成 dev） |
+| Metric on these 392 rows | 0.3.0 (held out) | 0.4.0 (now dev) |
 |---|---:|---:|
-| 状态正确率 | 53.1% | 74.5% |
-| 主张抽取召回 | 53.8% | 100.0% |
-| 错报冲突 | 2 | 0 |
-| 证据引用准确率 | 48.7%（195 格） | 100.0%（268 格） |
-| 错误肯定 | 0 / 30 | 0 / 30 |
+| Status accuracy | 53.1% | 74.5% |
+| Claim extraction recall | 53.8% | 100.0% |
+| False conflicts | 2 | 0 |
+| Evidence citation accuracy | 48.7% (195 cells) | 100.0% (268 cells) |
+| False positives | 0 / 30 | 0 / 30 |
 
-修完后这批表格不再是留出数据，所有案例都改标为 dev。**现在又没有留出集了，74.5% 不代表泛化能力。**
+After the fixes this batch of tables is no longer held-out data and every case is relabelled dev. **There is again no
+held-out set, and 74.5% says nothing about generalisation.**
 
-v1 主表的状态正确数从 31 降到 16，这是好事：有 16 格此前只能靠论文自己的 PDF 通过，现在如实判为证据不足（另有 1 格因键名修复转为通过，净减 15）。状态变差了，证据变真了。
+The number of correct statuses on the v1 main table dropped from 31 to 16, and that is good news: 16 cells previously
+passed only thanks to the paper's own PDF and are now honestly called insufficient evidence (1 further cell turned
+into a pass thanks to the key-name fix, so the net change is −15). The statuses got worse and the evidence got real.
 
-### 变异测试又发现一个真实缺陷
+### Mutation testing found another real defect
 
-修完后变异测试多出 24 个漏网，都在新读到的补充材料表格里。`main.csv` 含两个骨干，列的条件是 `backbone=stytr2`；`summary.json` 把骨干放在路径里，没有这个字段。代码把条件套到它上面，所有条目都被过滤掉，比较被静默跳过。
-也就是说，这两份结果不一致时工具不会发现。修复后漏过的只剩派生列的 8 个，它们同一行的来源列都判为冲突（已逐一确认）。
+After the fixes, mutation testing produced 24 more escapes, all in the newly readable supplementary-material tables.
+`main.csv` has two backbones and the condition of the column is `backbone=stytr2`; `summary.json` puts the backbone in
+the path and has no such field. The code applied the condition to it, every entry was filtered out, and the comparison
+was silently skipped. In other words, when these two results disagree the tool would not notice. After the fix only
+the 8 derived-column escapes remain, and in each of them the source column of the same row is called conflicting
+(each one confirmed by hand).
 
-### 未标注的单元格也要看
+### Unlabelled cells have to be looked at too
 
-project A 默认运行现在包含补充材料，已验证 327 格，多数没有标注。逐一核对了 24 个列映射与列标题，含义都对，例如 RGB SWD 对应 `editable_rgb_swd`。这只是抽查映射，不是逐格标注。
+The default project A run now includes the supplementary material and has 327 verified cells, most of them
+unlabelled. 24 column mappings and column headers were checked one by one and the meanings are all right — RGB SWD
+against `editable_rgb_swd`, for example. This is only a spot check of the mappings, not a per-cell labelling.
 
-### 判断
+### Judgement
 
-三轮下来有一个规律：**每次留出测量都发现调试集没有暴露的问题类型，而且一次比一次隐蔽**。第一次是解析失败，第二次是证据错误。继续用已有数据调规则的收益已经很小，下一步必须换新项目。
+Three rounds show a pattern: **every held-out measurement finds a kind of problem the tuning set did not expose, and
+each time it is more hidden than the last.** The first time it was parse failures, the second time wrong evidence.
+Tuning rules further on data already in hand has very little left to give; the next step must use a new project.
 
-### 下一步
+### Next steps
 
-1. 用一个未用过的项目做第三次留出。`~/Documents/Byzantine_Federated` 是候选，需要用户同意后才能读取。
-2. 同样先写标注、规则冻结、只运行一次，并逐条看引用。
-3. 根据结果决定进入 Phase 2，还是继续修规则。
+1. Use an unused project for a third held-out measurement. A federated-learning project is a candidate and needs the
+   user's permission before it can be read.
+2. Again write labels first, freeze the rules, run once, and read the citations one by one.
+3. Decide from the result whether to enter Phase 2 or keep fixing rules.
 
-## 2026-11-05 · 第三次留出的尝试：没有测成
+## 2026-11-05 · The third held-out attempt did not measure anything
 
-用户同意只读使用 `~/Documents/Byzantine_Federated`。运行前快照，运行后文件未变，规则冻结在 0.4.0。
+The user agreed to read-only use of the federated-learning project. A snapshot was taken before the run, the files
+were unchanged after it, and the rules were frozen at 0.4.0.
 
-### 这个项目不能做留出集
+### This project cannot be a held-out set
 
-它只有 10 个文件：学习计划、笔记和阅读材料（PDF、Markdown、TXT、HTML、DOCX），没有 JSON、CSV、日志或任何运行记录。表格中唯一的数字是学习优先级（1、2、3）。
-在这里算表格核验的分数没有意义，所以没有给它打分，也没有写入案例集。
+It has only 10 files: a study plan, notes and reading material (PDF, Markdown, TXT, HTML, DOCX), with no JSON, CSV,
+logs or any run record. The only numbers in its tables are study priorities (1, 2, 3). Scoring table verification here
+would be meaningless, so it was not scored and nothing was written into the case set.
 
-### 改做拒绝测试，结果是空转
+### A rejection test instead, and it turned out to be vacuous
 
-事先约定：不应有表格单元格被判已验证，也不应出现来自结果数值的冲突。
-结果：抽取到 0 条主张，0 条发现，134 条陈述列为未抽取。预期成立，但**是空转成立**：优先级被当作行号，工具根本没有遇到数值主张，所以这说明不了“有数值主张但没有结果时是否会拒绝”。这一点仍只有合成场景 `no_results_at_all` 覆盖。
+Agreed in advance: no table cell should be called verified, and no conflict should come from result values. Result: 0
+claims extracted, 0 findings, 134 statements listed as not extracted. The expectation held, but **it held vacuously**:
+the priorities were taken as row numbers, so the tool never met a numeric claim at all. It therefore says nothing about
+"will it refuse when there are numeric claims but no results". That is still covered only by the synthetic scenario
+`no_results_at_all`.
 
-### 顺带发现
+### Found on the way
 
-- pypdf 的字体警告会刷满命令行输出，把摘要行挤掉。这是 CLI 的小缺陷，尚未修改。
-- 只按文件名在 `~/Documents` 下搜索 3 层（`metrics*.json`、`results*.json`、`results*.csv`、`summary.json`），已用项目之外没有发现结果文件。这只是粗查，不能说明没有其他可用项目。
+- pypdf's font warnings flood the command-line output and push the summary lines out. This is a small CLI defect and
+  has not been changed yet.
+- A filename-only search 3 levels deep (`metrics*.json`, `results*.json`, `results*.csv`, `summary.json`) found no
+  result files outside the projects already used. This is only a rough check and does not prove that no other usable
+  project exists.
 
-### 现状
+### Where things stand
 
-0.4.0 仍然没有样本外测量，最新一次仍是 0.3.0 的 53.1%。本地可能已经没有合适的未用项目，下一步需要用户提供项目，或者下载公开的研究仓库。
+0.4.0 still has no out-of-sample measurement; the latest one remains 53.1% from 0.3.0. There may be no suitable unused
+project left locally, so the next step needs the user to provide a project, or a public research repository to be
+downloaded.
 
-## 2026-11-05（续）· 第三次留出测量：project B，19.1%
+## 2026-11-05 (continued) · Third held-out measurement: project B, 19.1%
 
-用户说换一个项目。在本机粗查后选了 project B：有结果文档，也有 `candidates/*/result.json`、评分 JSON 和保存的日志，之前没读过。它有 78G，大头是视频，工具只列出不读。
+The user asked for a different project. After a rough local search, project B was chosen: it has result documents
+as well as `candidates/*/result.json`, scoring JSON and saved logs, and it had never been read before. It is 78 GB,
+mostly video, which the tool lists but does not read.
 
-### 做法
+### Method
 
-规则冻结在 `5847fb6`。先手工逐格标注 9 份报告的 340 个单元格，再运行工具。一格多个数字时，全部有依据才算已验证，有一个和记录矛盾就算冲突，有一个没有记录就算证据不足。文档和提交说明不算运行记录。
+Rules frozen at `5847fb6`. The 340 cells of 9 reports were labelled by hand first, then the tool was run. When a cell
+holds several numbers, it counts as verified only if all of them have a basis, as conflicting if one contradicts the
+records, and as insufficient evidence if one has no record. Documents and commit messages do not count as run records.
 
-### 结果
+### Results
 
-状态正确率 19.1%，抽取召回 48.5%，错误肯定 0/150，错报冲突 0，已验证 recall 2.6%，引用准确率 3/5。详见 EVALUATION.md。
+Status accuracy 19.1%, extraction recall 48.5%, false positives 0/150, false conflicts 0, verified recall 2.6%,
+citation accuracy 3/5. Details in EVALUATION.md.
 
-### 我自己犯的错
+### A mistake of my own
 
-第一次评分把状态写成了 `insufficient`，工具用的是 `insufficient_evidence`，146 格不可能判对，所以第一次得到 1.5%。只改这个字符串后重新计分。规则和标注含义都没变，但这确实是评了两次，记录在此。
+The first scoring wrote the status as `insufficient` while the tool uses `insufficient_evidence`, so 146 cells could
+not possibly be right and the first run gave 1.5%. Only that string was changed and the scoring was repeated. Neither
+the rules nor the meaning of the labels changed, but it is true that the evaluation ran twice; recorded here.
 
-### 学到的
+### What was learned
 
-- **这次最大的问题是覆盖，不是误判。** 前几次的项目都是论文式表格：每格一个数，行对应字段。工程文档里一格常写 `97/3/2`，小数常写 `.7792`，表也常转置，证据还常在保存的命令行日志里。规则基本都没覆盖。
-- **错误肯定率会掩盖问题。** 两条已验证的数字恰好正确，引用却指向更晚模型的另一个字段。两行值都是 7，一个巧合被算成两票。如果只看错误肯定率，这件事根本看不见。
-- **静默漏检比漏检更糟。** 75 个没抽取的格子所在行不在“未抽取”列表里，复合单元格还被并进行名。用户会以为这一行都查过了。
-- **标注本身找到了真问题。** `S4_UNSEEN_PROBE.md` 第 50、51 行与日志不符，按报告里的数也算不回净分。工具没有发现，发现它的是逐行相加。这是这几次测量里第二处真实差异，第一处是 project A 的 B8。
-
-### 现状
-
-project B 这批还是留出状态。下一步如果据此修改规则，它就变成 dev，本地也没有下一个未用项目了。优先要修的是：碰巧相同的值不能算多票，复合单元格和前导省略小数要抽取，抽不到的格子要明确列出。
-
-## 2026-11-05（续）· 修复第三次留出发现的缺陷（0.5.0）
-
-用户说先修规则。这一改，project B 就从留出变成 dev，本地也没有下一个没用过的项目了。
-
-### 改了什么
-
-- **碰巧相同的值：** 一条记录不能同时支持两行。计数类字段再用小词表核对，“分错分支”不能对到 `abstained`。
-- **抽取：** 一格多个数字时，每个数字一条主张，按格内位置分别推断列映射。接受 `.7792`。全是数字的行，用第一个数字作行名。
-- **静默漏检：** 所有含数字但没抽取的单元格都逐格列入“未抽取”，不再并进行名。project B 的静默漏检从 75 格降到 0。
-- **转置表：** 列名是结果文件的键，整行所有列都对上才算映射。只验证，不判冲突。
-- **保存的日志：** `ensemble@hierarchy:32 [(47, 1, 10), …]` 里的 32 算名字。一行的数字个数算位置的一部分，形状不同的行不再混淆。
-
-### 开发中自己造成的回归
-
-每一条都是回归检查抓到的，分数本身看不到全部：
-
-1. 新抽取的小整数加单字母缩写（“B”对上 `batch`）造成 5 条错报冲突。改为小整数必须完整命中行名词。
-2. 这个修法太严时，植入错误的冲突 recall 从 80.7% 掉到 54.4%。只靠小整数的列把门槛定为三分之二行，才恢复。
-3. 转置表抢走了已有的列映射，让变异逃逸从 8 个涨到 22 个。改为已有列映射优先。
-4. 对 project B 单独跑变异测试发现 21 个逃逸：改掉一条记录后，映射转到同名子集或别的字段。改为各行必须同一父级，同名更深字段不算。降到 2 个。
-5. 我把 `85/7/10` 当成了日期，17 格因此没抽取。日期只认四位年份。
-
-### 结果
-
-状态正确率：project B 19.1% → 65.6%（223/340），抽取 100%，错误肯定 0，错报冲突 0，引用 77/77。原 783 格仍是 78.4%，原未见表格仍是 74.0%，合成场景 91.2% → 95.6%。测试 113 个通过，旧后端测试 42 个通过。project A 变异逃逸仍是 8 个；project B 2 个。
-
-**这些全是样本内分数。** 0.5.0 还没有样本外结果。
-
-### 还没解决
-
-- 4 处真实差异工具仍然查不出，要把日志逐行相加才看得到。
-- 行名和日志用词不同（“A 基线”）的日志行、数字键定位的 JSON 行还查不到。
-- 转置表上的错误只判证据不足。
-
-### Fieldnotes
-
-新建了 ResearchBridge 项目记录进度。当前会话的工具列表是旧的，没有 `create_project`，所以用配置里的同一条命令单独启动一次 bridge 来调用，并附上用户批准的原话。之前临时建的短期任务已标记完成。
-
-## 2026-11-05（续）· 第四次留出测量：公开仓库，recall 0
-
-本地没有未用项目了，用户让找公开仓库。
-
-### 做法
-
-先写筛选条件，再用 GitHub API 查 62 个候选，只看元数据、文件列表和报告开头，不运行工具。按列表顺序第一个通过的是 `pytorch-lifestream/ptls-experiments`。把仓库名、来源和大小告诉用户，用户确认后才克隆，固定在 `b60ec1f`。
-
-标注 5 份报告的 527 格，真值全部从记录文件直接解析。评分前把主要指标和判断点写进 `PREREGISTERED.md`，标注冻结后只评一次。规则停在 `c6e1c38`，这次没改。
-
-### 结果
-
-已验证 recall 0/45，冲突 recall 0/68，错误肯定 0/482，错报冲突 0，抽取召回 83.5%。444 条主张全部判为证据不足。状态正确率 77.6%，低于一律回答证据不足的 78.6%。详见 EVALUATION.md。
-
-### 学到的
-
-- **提前说清楚主要指标是对的。** 这个项目 414 格的真值是证据不足，状态正确率很好看，却完全没有意义。如果评完才选指标，我很可能会被 77.6% 带偏。
-- **这次最大的缺口只有一处写法。** `$\pm$` 不被识别，最有价值的 `results.md` 81 格全部没有抽取。project B 那次修了各种复合写法，还是没覆盖到别人的写法。
-- **修写法追不完。** 四次留出，每次都暴露新的格式问题。这次的另一个主因也不是格式：`contrastive` 对应 `mles_orig5`，要读目录和配置才知道。规则已经找到候选（308 条写着“有候选来源”），差的是判断哪个候选才对。这正是 Phase 2 Agent 该做的事。
-- **我在 0.5.0 写的“未抽取全部列出”并不完全成立。** 整行数字的表里，第一格被当作行名，没有抽取也没有列出。87 格里有 1 格是这样。
-- **标注又找到了真问题。** `results.md` 有 48 格均值来自 test、标准差来自 validation，还有 Retail 几行均值差很多。工具一条都没查到。这些差异只记录在这里，没有向上游反馈。
-
-### 现状
-
-ptls-experiments 还是留出状态。修规则就会把它变成 dev；如果先做 Phase 2，它可以作为 Agent 和规则基线都没调过的对比集。这个取舍留给用户。留出数据不再像之前那么稀缺：这次筛选还有其他通过条件的公开仓库。
-
-## 2026-11-05（续）· 修复第四次留出发现的缺陷（0.6.0）
-
-用户选择先修规则，ptls-experiments 从此算 dev。标注一个字都没改（新旧文件的 cases 完全相同，只有 split 变了）。
-
-### 改了什么
-
-- **`$\pm$`、`\pm`、`+/-`、`+-`** 都读作 `±`。
-- **表内小节：** `| **Gender** | **AUROC** |` 不再是待检查的行，下面的行归属这个数据集和指标，每节单独推断列映射。
-- **打印的表格：** 带列名的对齐文本按记录读取，小标题和列名都是字段。`Metric`、`split_name` 这类上下文终于能区分 test 和 validation、AUROC 和 accuracy。
-- **`±` 的第二个数：** 记录里有 `std` 时一定比较。记录没有时，判定里写明“只核对了均值”。
-- **静默漏检：** 整行都是 `±` 数字时不再把第一格当行名，逐格列出。
-
-### 回归抓到的问题
-
-只修前三项后，ptls 马上多查出 48 格冲突，但同时出现了 1 条错误肯定和 3 条错报冲突，这些都是这轮改动带来的，不看引用和映射很容易漏掉：
-
-- **数字被当成缩写。** `0.2` 分成 `0`、`2`，而单字母缩写规则让 `2` 匹配 `25`，于是 `temperature 0.2` 被验证到 `temp_0.25`；`0` 还能匹配 `0756`。现在缩写只限字母，行名里的数字要整个匹配。
-- **均值投给了区间下界。** 打印的表格每行都有 `t_int_l`、`t_int_h`，几行碰巧相同就凑够了票数，把列映射到 `res_bt_tuning.txt` 的 `t_int_l`。现在有均值的记录，其他统计量只回答点名要它们的列。
-- **我第一版的行解析太严。** 有些行没有后面的 `t_*` 列，alpha_battle 整节因此退回了按位置读取。后来改成有索引名时从左对齐。
-- **9444 少了 4 条是虚惊。** 151 是从上一级目录扫描的结果，147 是实验目录。我用旧代码逐行对比，三个真实项目没有任何差异。
-
-### 结果（全部样本内）
-
-ptls 上已验证 17/45，冲突 53/68，错误肯定 0，错报冲突 0，来源全部正确，状态正确率 91.1%。这个 91.1% 和之前一样要打折：414 格本来就是证据不足。
-
-旧项目不受影响：project B 65.6%，project A (unseen tables) 74.0%，原 783 格 78.4%，合成 95.6%。变异测试 project A 逃逸 8，project B 逃逸 2（判冲突从 309 变成 304），ptls 注入 135 处逃逸 0。
-
-### 还没解决
-
-- **行名是概念的情况基本没动。** `contrastive` 对应 `mles_orig5`，要读目录和配置才知道。已验证还差的 28 格大多是这个原因，这是 Phase 2 的事。
-- **一节里多数行都错时映射不出来。** Retail 表 1 只有 2/6 行对得上，结果 4 格明显的错误只判证据不足。规则无法区分“报告错了”和“映射错了”。
-- **有两个映射看着可疑但没造成错判。** `random_features` 的两列对到了 `res_bt_tuning.txt`，这些行最后都因为不唯一判了证据不足。
-- **0.6.0 没有样本外分数。** 修的是这个仓库暴露的问题，新仓库大概率还会有新写法。
-
-## 2026-11-05（续）· 第五次留出测量：公开仓库，已验证 21.5%
-
-用户确认后克隆 `Artur-Mo/VulnerabilityDetectors-Paper`，固定在 `3a97f00`。列表里排在它前面的仓库报告由脚本生成，不符合“优先人写”，所以跳过。
-
-### 做法
-
-规则冻结在 `18db56f`。标注 5 份报告的 196 格，真值从 JSON、CSV 和 gz 文件直接读取；三个 seed 的总表再用逐 seed 文件重算一遍，30 格没有差异。评分前写好 `PREREGISTERED.md`，只评一次。
-
-### 结果
-
-已验证 42/195，引用 42/42 正确，错报冲突 2，抽取 89.3%，没有静默漏检。植入 258 处错误，判冲突 207，逃逸 1（记录值正好是 0.48005，0.4800 和 0.4801 都合理，不算真错）。这个项目没有真实差异，测不了冲突 recall。详见 EVALUATION.md。
-
-### 学到的
-
-- **这次预先说清楚“测不了什么”很有用。** 项目太规范，错误肯定率只有 1 个负例，冲突 recall 无从算起。如果只报 0 个错误肯定，会显得很漂亮，其实什么都没说明。
-- **规则确实能查，但条件很窄。** 行名和字段名几乎一致的两张表 42/42 全对，其余表全部弃权。
-- **缺口从写法转向了上下文。** seed 42 写在表标题里，`@256` 写在列标题里，`Clean-trained` 要理解含义。前两种还能靠规则，第三种要 Agent。
-- **第一次在留出集上看到错报冲突。** CSV 末尾的统计段有 `Semantics preserved = Yes, 26` 和 `= No, 4`，规则选了 `No`，说报告错了。行名只差 `Yes`/`No` 时不该选出唯一一条。这是规则的真缺陷。
-
-### 现状
-
-规则没改，这个仓库仍是留出集。下一步是继续修规则还是开始 Phase 2，留给用户决定。
-
-## 2026-11-06 · 修复错报冲突（0.6.1）
-
-用户选择先修错报冲突，VulnerabilityDetectors-Paper 从此算 dev。标注没改。
-
-### 根因
-
-`= Yes` 和 `= No` 两条记录本该打平，判证据不足。但 CSV 同一行还有 `86.70%` 和 `13.30%`，百分比被当成了名字。`13.30%` 里的 `30` 恰好和文件名 `manual_review_30_completed` 重复，少扣了 0.25 分，`No` 就成了唯一最高分。一个完全无关的数字决定了选哪条记录。
-
-### 改了什么
-
-- **百分比不算名字。** 这是根因。
-- **判冲突前多看一步。** 如果有同样匹配这一行、各带不同限定词的记录持有报告的数字，就不能说报告错了，改判证据不足并请人确认。
-- **`sample_sd`、`sample_std`** 加入标准差字段。
-
-### 第一版防线太宽
-
-第一版只要求“同样匹配这一行”。真实项目没有变化，错报冲突也没了，分数上看不出问题，但变异测试判冲突的数量少了 29（project B 15、project A 13、ptls 1），主要是“抄其他行”。比如 `uniform` 抄了 `uniform_delta` 的数，防线会放过，可 `uniform_delta` 明明是另一个东西。收窄为两条记录要各有对方没有的限定词后，判冲突数和逃逸数都完全恢复。**这是变异测试再次抓到分数看不到的问题。**
-
-### 结果（全部样本内）
-
-VulnerabilityDetectors-Paper 已验证 42/195，错报冲突从 2 变成 0。旧项目不受影响：project B 65.6%、ptls 91.1%、原 783 格 78.4%、合成 95.6%，三个真实项目新旧结果逐行相同。变异逃逸 project A 8、project B 2、ptls 0、VulnerabilityDetectors-Paper 1。128 个测试和旧后端 42 个测试通过。
-
-### 还没解决
-
-第五次测量暴露的其他缺口都没动：表标题和列标题里的条件（seed 42、`@256`）、带前缀的数字和区间、要计数或做减法的表、要理解含义的行名。0.6.1 没有样本外分数，目前也没有留出集。
-
-## 2026-11-06（续）· Phase 2：有边界的调查，先离线验证（0.7.0）
-
-用户让开始 Phase 2。转型文档要求上传研究数据前先说明范围并取得批准，所以这一步**没有调用任何真实模型**，只用脚本模型和离线测试。
-
-### 设计
-
-模型只提对应关系，不下结论。它读文件，提出“这张表的每行每列对应哪个文件的哪个键”，代码取值比较后决定状态。只处理规则判证据不足的单元格，规则已有的结论不会变。提议存进报告，可以不调用模型重新计算，这样 Agent 的结果也能重复。
-
-没有用旧后端的适配器，因为它依赖 SQLAlchemy 和 openai，而 `researchbridge` 只依赖标准库和 pypdf。沿用了它的用量账本、每分钟限速和“429 就停”。
-
-### 离线测试抓到的问题
-
-写了两个不走网络的提议者，在两个公开仓库上跑：
-
-- **理想映射：** 我读文件后手写的正确映射，看门槛会不会误拒，并估算上限。
-- **攻击者：** 不管含义，只找数字相符、行名共享一个词的键，每张表可以试很多次，模拟最坏的模型。
-
-**第一版攻击报告“0 通过”是假的。** 攻击脚本没限定列，提议覆盖了所有列，因为数值不符才被拒，不是门槛的功劳。修好后第二版仍只有 5 个提议，因为它漏掉了打印表格，而碰巧相同的数字大多在那里。第三版才打穿：ptls 那 351 格没有记录的数据里，出现 **3 条错误肯定和 25 条错报冲突**。
-
-原因是别名检查太弱。`1 random feature and hidden size x2` 只要和 `res_bt_tuning.txt` 的特征名共享 `hidden`、`size` 就算对上，而那个文件有几十种超参数组合，总能凑到数字。
-
-改成：
-
-- 共同的词要能在表里唯一选出这一行（`M1-home` 对 `M1_home` 可以；`hidden size` 不行，其他行也有）。
-- 选不出时算弱别名：这一行要有多个不同的数值全部相符才算，而且不能产生冲突。
-- 映射要覆盖至少一半的行，和规则的要求一致。
-
-### 结果（离线，全部样本内）
-
-| 提议者 | VulnerabilityDetectors-Paper 已验证 | ptls 错误肯定 / 错报冲突 | 错引 |
+- **The biggest problem this time is coverage, not misjudgement.** The earlier projects all had paper-style tables:
+  one number per cell, a row per field. Engineering documents often write `97/3/2` in a cell, write decimals as
+  `.7792`, transpose tables, and keep the evidence in saved command-line logs. The rules cover almost none of that.
+- **The false positive rate hides problems.** The two verified numbers happen to be correct, but the citations point
+  at another field of a later model. Both rows hold the value 7, so one coincidence was counted as two votes. Looking
+  only at the false positive rate, this would be invisible.
+- **A silent miss is worse than a miss.** The rows of 75 unextracted cells are not in the "not extracted" list, and
+  composite cells were merged into row names. The user would think the whole row had been checked.
+- **The labelling itself found a real problem.** Lines 50 and 51 of `S4_UNSEEN_PROBE.md` disagree with the logs, and
+  the net score cannot be recomputed from the numbers in the report either. The tool did not find it; adding the lines
+  up by hand did. This is the second real difference found by these measurements; the first was B8 in project A.
+
+### Where things stand
+
+The project B batch is still held out. If the rules are changed on the basis of it, it becomes dev and there is no
+next unused project locally. The priorities for fixing: values that coincide by chance must not count as several
+votes, composite cells and leading-dot decimals must be extracted, and cells that cannot be extracted must be listed
+explicitly.
+
+## 2026-11-05 (continued) · Fixing the defects found by the third held-out run (0.5.0)
+
+The user asked to fix the rules first. That change moves project B from held-out to dev, and there is no next
+unused project locally either.
+
+### What changed
+
+- **Values that coincide by chance:** one record can no longer support two rows. Count-like fields are checked against
+  a small vocabulary as well, so "wrongly split branches" cannot match `abstained`.
+- **Extraction:** when a cell holds several numbers, each number becomes its own claim and the column mapping is
+  inferred per position inside the cell. `.7792` is accepted. For a row of only numbers, the first number is the row
+  name.
+- **Silent misses:** every cell that contains a number but was not extracted is now listed cell by cell under "not
+  extracted", instead of being merged into the row name. project B's silent misses went from 75 cells to 0.
+- **Transposed tables:** the column names are the keys of the result file, and the mapping only counts when every
+  column of the row matches. Verify only, never a conflict.
+- **Saved logs:** the 32 in `ensemble@hierarchy:32 [(47, 1, 10), …]` counts as a name. The number of numbers in a row
+  is part of the position, so rows of different shapes are no longer confused.
+
+### Regressions I caused during development
+
+Each of these was caught by a regression check; the scores alone do not show all of them:
+
+1. Newly extracted small integers plus single-letter abbreviations ("B" matching `batch`) caused 5 false conflicts.
+   Changed so that a small integer must hit a row-name word completely.
+2. When that fix was too strict, conflict recall on planted errors fell from 80.7% to 54.4%. Columns that rely only
+   on small integers got a threshold of two thirds of the rows, which restored it.
+3. Transposed tables stole existing column mappings, raising mutation escapes from 8 to 22. Existing column mappings
+   now take priority.
+4. Mutation testing on project B alone found 21 escapes: after one record was changed, the mapping moved to a
+   same-named subset or another field. Changed so that all rows must share the same parent, and a deeper field with
+   the same name does not count. Down to 2.
+5. I took `85/7/10` for a date, so 17 cells were not extracted. A date is only recognised with a four-digit year.
+
+### Results
+
+Status accuracy: project B 19.1% → 65.6% (223/340), extraction 100%, false positives 0, false conflicts 0,
+citations 77/77. The original 783 cells stay at 78.4%, the original unseen tables at 74.0%, synthetic scenarios
+91.2% → 95.6%. 113 tests pass. project A mutation escapes are still 8; project B has 2.
+
+**All of these are in-sample scores.** 0.5.0 has no out-of-sample result yet.
+
+### Still unsolved
+
+- 4 real differences are still undetectable by the tool and can only be seen by adding up log lines by hand.
+- Log lines whose wording differs from the row name ("A baseline"), and JSON rows addressed by a numeric key, still
+  cannot be found.
+- Errors on transposed tables are only called insufficient evidence.
+
+### Project notes
+
+A ResearchBridge project record was created to track progress. The tool list of the current session was out of date
+and had no `create_project`, so the same command from the configuration was used to start a bridge once on its own,
+with the user's approval quoted. The short-lived tasks created earlier were marked complete.
+
+## 2026-11-05 (continued) · Fourth held-out measurement: a public repository, recall 0
+
+There was no unused project locally, so the user asked for a public repository.
+
+### Method
+
+Screening criteria were written first, then 62 candidates were queried through the GitHub API, looking only at
+metadata, file lists and the beginning of reports; the tool was not run. The first to pass in list order was
+`pytorch-lifestream/ptls-experiments`. The repository name, source and size were told to the user, and only after
+confirmation was it cloned and pinned at `b60ec1f`.
+
+527 cells of 5 reports were labelled, with every truth parsed directly from the record files. Before scoring, the main
+metrics and decision points were written into `PREREGISTERED.md`, and after the labels were frozen the evaluation ran
+once. The rules stayed at `c6e1c38`; nothing was changed this time.
+
+### Results
+
+Verified recall 0/45, conflict recall 0/68, false positives 0/482, false conflicts 0, extraction recall 83.5%. All
+444 claims were called insufficient evidence. Status accuracy 77.6%, below the 78.6% of answering "insufficient
+evidence" to everything. Details in EVALUATION.md.
+
+### What was learned
+
+- **Stating the main metric in advance was right.** 414 cells of this project have the truth "insufficient evidence",
+  so status accuracy looks good and means nothing at all. Had the metric been chosen after the evaluation, I would
+  probably have been misled by 77.6%.
+- **The biggest gap this time was a single notation.** `$\pm$` was not recognised, so all 81 cells of the most
+  valuable `results.md` were not extracted. The project B round fixed all kinds of composite notations and still
+  missed someone else's.
+- **Chasing notations never ends.** Four held-out rounds, four new format problems. The other main cause this time was
+  not a format either: `contrastive` corresponds to `mles_orig5`, which you only know by reading the directories and
+  the configuration. The rules already found candidates (308 rows say "there are candidate sources"); what is missing
+  is judging which candidate is right. That is exactly what the Phase 2 agent is for.
+- **"Everything not extracted is listed", which I wrote in 0.5.0, does not fully hold.** In a table where a whole row
+  is numbers, the first cell is taken as the row name and is neither extracted nor listed. 1 of 87 cells was like
+  this.
+- **The labelling found a real problem again.** In `results.md`, 48 cells take their mean from test and their standard
+  deviation from validation, and several Retail rows have very different means. The tool found none of it. These
+  differences are only recorded here and were not reported upstream.
+
+### Where things stand
+
+ptls-experiments is still held out. Fixing rules turns it into dev; doing Phase 2 first keeps it as a comparison set
+that neither the agent nor the rule baseline has been tuned on. That trade-off is left to the user. Held-out data is
+no longer as scarce as before: this screening pass found other public repositories that meet the criteria.
+
+## 2026-11-05 (continued) · Fixing the defects found by the fourth held-out run (0.6.0)
+
+The user chose to fix the rules first, so ptls-experiments counts as dev from now on. Not a single label was changed
+(the cases of the old and new files are identical; only the split differs).
+
+### What changed
+
+- **`$\pm$`, `\pm`, `+/-`, `+-`** are all read as `±`.
+- **Sections inside a table:** `| **Gender** | **AUROC** |` is no longer a row to check; the rows below belong to that
+  dataset and metric, and each section infers its column mapping separately.
+- **Printed tables:** aligned text with column names is read as records, where small headings and column names are
+  both fields. Contexts such as `Metric` and `split_name` can finally tell test from validation and AUROC from
+  accuracy.
+- **The second number of `±`:** always compared when the record has `std`. When it does not, the judgement states
+  "only the mean was checked".
+- **Silent misses:** when a whole row consists of `±` numbers, the first cell is no longer taken as the row name, and
+  every cell is listed.
+
+### Problems caught by regressions
+
+After only the first three fixes, ptls immediately produced 48 more conflicts, but also 1 false positive and 3 false
+conflicts, all caused by this round's changes and easy to miss without reading the citations and mappings:
+
+- **Numbers were taken for abbreviations.** `0.2` was split into `0` and `2`, and the single-letter abbreviation rule
+  let `2` match `25`, so `temperature 0.2` was verified against `temp_0.25`; `0` could even match `0756`. Abbreviations
+  are now limited to letters, and a number in a row name must match in full.
+- **The mean voted for the lower bound of an interval.** Every row of the printed table has `t_int_l` and `t_int_h`,
+  and a few rows that happened to be equal gathered enough votes to map the column to `t_int_l` of
+  `res_bt_tuning.txt`. Now, when a record has a mean, its other statistics only answer the columns that name them.
+- **My first row parser was too strict.** Some rows have no trailing `t_*` columns, so the whole alpha_battle section
+  fell back to positional reading. It was later changed to align from the left when an index name exists.
+- **The 4 missing rows in the NER project were a false alarm.** 151 is the result of scanning the parent directory and
+  147 the experiment directory. I compared line by line with the old code and the three real projects show no
+  difference at all.
+
+### Results (all in-sample)
+
+On ptls: verified 17/45, conflicts 53/68, false positives 0, false conflicts 0, every source correct, status accuracy
+91.1%. That 91.1% needs the usual discount: 414 cells were insufficient evidence to begin with.
+
+The older projects are unaffected: project B 65.6%, project A (unseen tables) 74.0%, the original 783 cells 78.4%,
+synthetic 95.6%. Mutation testing: project A 8 escapes, project B 2 escapes (conflicts called went from 309 to
+304), ptls 135 injections with 0 escapes.
+
+### Still unsolved
+
+- **Row names that are concepts have barely moved.** `contrastive` corresponds to `mles_orig5`, which you only know by
+  reading the directories and the configuration. Most of the 28 verified cells still missing are of this kind; that
+  is Phase 2 work.
+- **When most rows of a section are wrong, no mapping can be made.** Only 2 of 6 rows of Retail table 1 match, so 4
+  obvious errors were only called insufficient evidence. The rules cannot tell "the report is wrong" from "the mapping
+  is wrong".
+- **Two mappings look suspicious but caused no misjudgement.** Two columns of `random_features` mapped to
+  `res_bt_tuning.txt`; those rows all ended as insufficient evidence because they were not unique.
+- **0.6.0 has no out-of-sample score.** What was fixed is what this repository exposed; a new repository will most
+  likely have new notations.
+
+## 2026-11-05 (continued) · Fifth held-out measurement: a public repository, verified 21.5%
+
+After the user's confirmation, `Artur-Mo/VulnerabilityDetectors-Paper` was cloned and pinned at `3a97f00`. The
+repositories listed before it have script-generated reports, which fails "prefer human-written", so they were
+skipped.
+
+### Method
+
+Rules frozen at `18db56f`. 196 cells of 5 reports were labelled, with the truth read directly from JSON, CSV and gz
+files; the summary table of the three seeds was recomputed from the per-seed files and 30 cells showed no difference.
+`PREREGISTERED.md` was written before scoring and the evaluation ran once.
+
+### Results
+
+Verified 42/195, citations 42/42 correct, false conflicts 2, extraction 89.3%, no silent misses. 258 errors were
+planted: 207 called conflicting, 1 escape (the recorded value is exactly 0.48005, so both 0.4800 and 0.4801 are
+reasonable and it is not a real error). This project has no real differences, so conflict recall cannot be measured.
+Details in EVALUATION.md.
+
+### What was learned
+
+- **Saying in advance what cannot be measured was useful here.** The project is too well behaved: the false positive
+  rate has only 1 negative case and conflict recall cannot be computed at all. Reporting "0 false positives" alone
+  would look great and say nothing.
+- **The rules really can check, but only in a narrow setting.** The two tables whose row names almost equal the field
+  names were 42/42 right; every other table abstained.
+- **The gap moved from notation to context.** seed 42 is written in the table title, `@256` in the column header, and
+  `Clean-trained` needs an understanding of the meaning. The first two can still be done by rules; the third needs an
+  agent.
+- **The first false conflicts on a held-out set.** The statistics block at the end of the CSV has
+  `Semantics preserved = Yes, 26` and `= No, 4`; the rules picked `No` and declared the report wrong. When row names
+  differ only by `Yes`/`No`, no unique record should be selected. This is a real defect in the rules.
+
+### Where things stand
+
+The rules were not changed and this repository is still held out. Whether to keep fixing rules or start Phase 2 is
+left to the user.
+
+## 2026-11-06 · Fixing the false conflicts (0.6.1)
+
+The user chose to fix the false conflicts first, so VulnerabilityDetectors-Paper counts as dev from now on. The
+labels were not changed.
+
+### Root cause
+
+The two records `= Yes` and `= No` should have tied and produced insufficient evidence. But the same CSV row also
+holds `86.70%` and `13.30%`, and percentages were treated as names. The `30` in `13.30%` happens to repeat the file
+name `manual_review_30_completed`, so 0.25 points less were subtracted and `No` became the unique top score. A
+completely unrelated number decided which record was chosen.
+
+### What changed
+
+- **A percentage is not a name.** That is the root cause.
+- **One more look before calling a conflict.** If another record that matches this row equally well, each with a
+  different qualifier, holds the reported number, the report cannot be declared wrong; it becomes insufficient
+  evidence and a human is asked.
+- **`sample_sd`, `sample_std`** were added to the standard-deviation fields.
+
+### The first version of the guard was too wide
+
+The first version only required "matches this row equally well". The real projects did not change and the false
+conflicts were gone, so nothing looked wrong in the scores — but mutation testing called 29 fewer conflicts
+(project B 15, project A 13, ptls 1), mostly "copied from another row". For example, `uniform` copying the
+number of `uniform_delta` would be let through, although `uniform_delta` is plainly a different thing. After
+narrowing it so that the two records must each have a qualifier the other lacks, both the conflict counts and the
+escape counts were fully restored. **This is mutation testing once again catching a problem the scores could not
+see.**
+
+### Results (all in-sample)
+
+VulnerabilityDetectors-Paper: verified 42/195, false conflicts from 2 to 0. The older projects are unaffected:
+project B 65.6%, ptls 91.1%, the original 783 cells 78.4%, synthetic 95.6%, and the old and new results of the
+three real projects are identical row by row. Mutation escapes: project A 8, project B 2, ptls 0,
+VulnerabilityDetectors-Paper 1. 128 tests pass.
+
+### Still unsolved
+
+None of the other gaps exposed by the fifth measurement were touched: conditions in table titles and column headers
+(seed 42, `@256`), numbers with prefixes and intervals, tables that need counting or subtraction, and row names whose
+meaning has to be understood. 0.6.1 has no out-of-sample score and there is currently no held-out set.
+
+## 2026-11-06 (continued) · Phase 2: bounded investigation, verified offline first (0.7.0)
+
+The user asked to start Phase 2. The transition document requires stating the scope and getting approval before
+uploading research data, so this step **called no real model**; only scripted models and offline tests were used.
+
+### Design
+
+The model only proposes correspondences and never draws a conclusion. It reads files and proposes "which key of
+which file each row and column of this table corresponds to"; the code reads the values, compares them and decides the
+status. Only cells the rules call insufficient evidence are handled, and a conclusion the rules already reached never
+changes. Proposals are stored in the report and can be recomputed without calling a model, so the agent's result is
+repeatable too.
+
+The old backend's adapter was not used, because it depends on SQLAlchemy and openai while `researchbridge` depends
+only on the standard library and pypdf. Its usage ledger, per-minute rate limit and "stop on 429" were carried over.
+
+### Problems caught by offline testing
+
+Two proposers that never touch the network were written and run on two public repositories:
+
+- **Ideal mapping:** correct mappings written by hand after I read the files, to see whether the thresholds reject
+  them wrongly and to estimate the upper bound.
+- **Attacker:** ignores meaning and only looks for keys whose numbers match and whose row name shares a word; it may
+  try many times per table, simulating the worst possible model.
+
+**The first attack report of "0 accepted" was false.** The attack script did not restrict itself to a column, so its
+proposals covered every column and were rejected only because the numbers did not match — not thanks to the
+thresholds. After the fix, the second version still had only 5 proposals because it missed the printed tables, where
+most of the coincidentally equal numbers are. The third version broke through: among the 351 cells of ptls that have
+no records, it produced **3 false positives and 25 false conflicts**.
+
+The reason was a weak alias check. `1 random feature and hidden size x2` counted as matching as long as it shared
+`hidden` and `size` with a feature name of `res_bt_tuning.txt`, and that file has dozens of hyperparameter
+combinations, so numbers could always be found.
+
+Changed to:
+
+- The shared words must single out this row in the table (`M1-home` against `M1_home` is fine; `hidden size` is not,
+  because other rows have it too).
+- When they cannot, it counts as a weak alias: the row must have several distinct numbers all matching, and must not
+  produce a conflict.
+- The mapping must cover at least half of the rows, as the rules require.
+
+### Results (offline, all in-sample)
+
+| Proposer | VulnerabilityDetectors-Paper verified | ptls false positives / false conflicts | Wrong citations |
 |---|---:|---:|---:|
-| 只用规则 | 42/195 | 0 / 0 | 0 |
-| 攻击者（收紧前） | | 3 / 25 | |
-| 攻击者（收紧后） | 93/195 | 0 / 0 | 0 |
-| 理想映射 | 101/195 | 未写 | 0 |
+| Rules only | 42/195 | 0 / 0 | 0 |
+| Attacker (before tightening) | | 3 / 25 | |
+| Attacker (after tightening) | 93/195 | 0 / 0 | 0 |
+| Ideal mapping | 101/195 | not written | 0 |
 
-攻击者在 Vuln 上提到 93 不是漏洞：那里的真值几乎都是已验证，引用也都正确。理想映射的 101 只是我写的这一组，不是真正的上限，比如 `Dirty-trained / raw Juliet` 三列都是 1.0000，数值不够区分，这一行交给人确认。
+The attacker reaching 93 on Vuln is not a loophole: the truth there is almost always "verified" and the citations are
+all correct. The 101 of the ideal mapping is only the set I wrote, not a real upper bound — for example all three
+columns of `Dirty-trained / raw Juliet` are 1.0000, so the numbers cannot distinguish them and that row is handed to
+a human.
 
-### 还不能说明什么
+### What this still cannot show
 
-- **门槛是看着攻击结果收紧的。** 攻击者是我写的，只针对单列，更聪明的模型可能找到别的路。真实结论要等留出集。
-- **还没调用过真实模型。** 模型实际能提出多少正确映射、花多少时间和额度，都不知道。
-- **模型提不了的格子。** 差值、计数、带前缀的数字和区间都还没有办法处理。
+- **The thresholds were tightened while looking at the attack results.** I wrote the attacker, it only targets a
+  single column, and a smarter model may find another way. The real conclusion has to wait for a held-out set.
+- **No real model has been called yet.** How many correct mappings a model can actually propose, and how much time
+  and quota it costs, are unknown.
+- **Cells a model cannot propose for.** Differences, counts, numbers with prefixes and intervals still cannot be
+  handled.
 
-## 2026-11-06 至 11-11 · Phase 2：第一次调用真实模型
+## 2026-11-06 to 11-11 · Phase 2: the first real model calls
 
-用户批准把两个公开仓库的内容发送给 NVIDIA 上的 DeepSeek V4.1 Flash。私有项目一个都没发。
+The user approved sending the content of two public repositories to DeepSeek V4.1 Flash on NVIDIA. No private project
+was sent.
 
-### 第一次连不上
+### The first connection failed
 
-两次请求都在 0.2 秒内失败。不带内容和密钥做了一次诊断：这个 Python 环境没有根证书（`cafile None`），curl 用的是系统证书所以正常。改为用环境里已有的 `certifi`，证书校验保持开启。同时发现两个问题：错误信息只写 `URLError`，看不出原因；“发送字符数”在发送前就累加了，失败时也算。都已修正。
+Both requests failed within 0.2 seconds. A diagnosis without content and without the key showed that this Python
+environment has no root certificates (`cafile None`), while curl uses the system certificates and works. Changed to
+use `certifi`, which is already in the environment, with certificate verification still on. Two further problems were
+found: the error message only said `URLError`, which hides the reason, and the "characters sent" counter was
+incremented before sending, so it also counted failures. Both fixed.
 
-### 结果
+### Results
 
-详见 EVALUATION.md。Vuln 上模型第一轮把已验证从 42 提到 86，第二轮因为接口连续返回 500 只到 72；ptls 两轮都没有提升。四次运行都没有错判、没有错引，费用为 0。
+Details in EVALUATION.md. On Vuln the model's first round raised verified from 42 to 86; the second round only
+reached 72 because the endpoint returned 500 repeatedly; on ptls neither round improved anything. All four runs had
+no misjudgements, no wrong citations and cost 0.
 
-### 学到的
+### What was learned
 
-- **门槛有用，但瓶颈在调查效率。** 模型提出的映射里，被接受的都对；被拒的，要么数值不够，要么模板写错（用了不存在的 `{line}` 占位符）。真正卡住的是时间：免费接口每次 50 到 115 秒，30 分钟只够查几张表。
-- **按大小挑表很浪费。** ptls 第一轮 40 次请求全用在没有结果文件的实验上。改成各报告轮流后好了一些，但按文件名排序让 `results.md` 排在了最后。哪张表值得查，应该由规则先给信号，比如有没有候选来源。
-- **一次接口错误不该结束整次运行。** 现在连续两次 500 就停，Vuln 第二轮因此只查了 2 张表。应该跳过这张表、稍后再试。
-- **会话中断会丢掉后台任务。** Vuln 第二轮第一次跑到一半随会话结束，没有写出报告，scratchpad 里的检查脚本也被清空。检查脚本已改放在 `var/researchbridge/scripts/`。
+- **The thresholds are useful, but the bottleneck is investigation efficiency.** Among the mappings the model
+  proposed, every accepted one was right; the rejected ones had either too few numbers or a malformed template (a
+  `{line}` placeholder that does not exist). What really blocks it is time: the free endpoint takes 50 to 115 seconds
+  per call, so 30 minutes is only enough for a few tables.
+- **Picking tables by size is wasteful.** All 40 requests of ptls's first round went to experiments with no result
+  file. Taking turns between reports helped, but sorting by file name put `results.md` last. Which table is worth
+  investigating should be signalled by the rules first — for example whether there are candidate sources.
+- **One endpoint error should not end the whole run.** Two consecutive 500s currently stop it, which is why the second
+  Vuln round only investigated 2 tables. It should skip that table and retry later.
+- **A session interruption loses background tasks.** The second Vuln round was cut in half by the session ending, no
+  report was written, and the check scripts in the scratchpad were cleared. The check scripts now live in
+  `var/researchbridge/scripts/`.
 
-### 还没做
+### Not done yet
 
-- 没有样本外结果。需要一个新的公开仓库，克隆和上传都要用户确认。
-- 上面三条调查效率问题都还没修。（11-11 已修，见下一节。）
+- No out-of-sample result. A new public repository is needed, and both cloning and uploading need the user's
+  confirmation.
+- The three investigation-efficiency problems above were not fixed yet. (Fixed on 11-11, see the next section.)
 
-## 2026-11-11 · Phase 2：改进调查顺序和出错处理
+## 2026-11-11 · Phase 2: improving investigation order and error handling
 
-只改调查过程，判定代码不动。
+Only the investigation process changed; the decision code was left alone.
 
-### 改了什么
+### What changed
 
-- **按规则信号排序。** 先查报告文字点名了结果文件的表（例如表上方写了 `modernbert_summary_42_43_44.json`），再查同目录有记录的表，最后查没有任何记录的表。同一级里各报告仍然轮流。
-- **一次接口错误只跳过这张表。** 这张表放到队尾重试一次；连续两次错误才结束运行；429 和预算用完仍然立即停止。错误记在运行日志的 `errors` 里。
+- **Ordering by rule signals.** First the tables whose report text names a result file (for example
+  `modernbert_summary_42_43_44.json` written above the table), then tables with records in the same directory, and
+  last tables with no records at all. Reports still take turns within a level.
+- **One endpoint error only skips this table.** The table goes to the back of the queue and is retried once; two
+  errors in a row end the run; 429 and an exhausted budget still stop immediately. Errors are recorded in the run
+  log's `errors`.
 
-之前试过只用“规则找到了候选来源”的格子数排序，但真实表和巧合表的这个数差不多，分不开，所以它现在只在前两项相同时用来决定先后。
+Sorting only by the number of cells where "the rules found a candidate source" was tried before, but real tables and
+coincidence tables have similar counts and cannot be told apart, so it is now only used to break ties between the
+first two criteria.
 
-### 第三轮结果
+### Third round results
 
-两个仓库各跑一轮，范围和预算不变。排序按预期工作，ptls 没再浪费在 `random_features` 上。但接口比上次慢了将近一倍（每次请求中位数 101 秒，之前 55 秒，输入量相同），30 分钟只够 17 到 18 次请求，每个仓库只查了 3 张表。Vuln 已验证 65/195，低于第一轮的 86；ptls 仍然没有提升。没有错判、没有错引，费用为 0。
+One round on each of the two repositories, with the same scope and budget. The ordering worked as intended and ptls
+no longer wasted requests on `random_features`. But the endpoint was almost twice as slow as last time (median 101
+seconds per request, previously 55, with the same input size), so 30 minutes allowed only 17 to 18 requests and each
+repository got through 3 tables. Vuln verified 65/195, below the 86 of the first round; ptls still had no improvement.
+No misjudgements, no wrong citations, cost 0.
 
-所以这一轮不能说明效率提高了。它说明的是：在这个免费接口上，时间预算才是真正的限制，排序只能决定这几张表查哪几张。
+So this round cannot show that efficiency improved. What it shows is that on this free endpoint the time budget is
+the real limit, and ordering only decides which few tables get investigated.
 
-### 顺带发现
+### Found on the way
 
-- **确认项附错了格子。** 模型只对一列提出的候选，原来会附到同一行所有列上。Vuln 第三轮的 26 项确认里，有 12 项是这样多出来的（表 5 的 `@2048 F1` 等列）。已修，只附到提议覆盖的格子上，加了测试。用保存的提议重算三轮：状态一格没变，Vuln 的确认项第一轮 17→15、第二轮 11→8、第三轮 26→14。
-- **提议格式写不出“行 × 列”决定的键。** ptls 固定轮次表的文件名和记录名同时取决于行和列，现在只能分别给行和列一个键。要支持，就得允许按格子给键，但那样模型几乎可以给每格单独挑一个数，门槛要重新设计。先记下，没改。
+- **Confirmation items were attached to the wrong cells.** A candidate the model proposed for one column used to be
+  attached to every column of the same row. Of the 26 confirmations in Vuln's third round, 12 were extras of this
+  kind (the `@2048 F1` column of table 5 and others). Fixed, so they attach only to the cells the proposal covers,
+  with a test. Recomputing the three rounds from the saved proposals: not a single status changed, and Vuln's
+  confirmations went 17 → 15 in round one, 11 → 8 in round two and 26 → 14 in round three.
+- **The proposal format cannot express a key decided by "row × column".** In ptls's fixed-round table the file name and
+  the record name depend on both the row and the column, and today only one key per row and one per column can be
+  given. Supporting it would mean allowing a key per cell, but then the model could pick a number per cell almost
+  freely and the thresholds would have to be redesigned. Noted, not changed.
 
-### 还没做
+### Not done yet
 
-- 没有样本外结果。
-- 时间预算和接口速度：要么放宽时间、只用请求数限制，要么换更快的接口，都需要用户决定。
+- No out-of-sample result.
+- Time budget and endpoint speed: either relax the time and limit only by request count, or switch to a faster
+  endpoint; both need the user's decision.
 
-## 2026-11-11 · Phase 2：只限请求数（第四轮）
+## 2026-11-11 · Phase 2: request count only (fourth round)
 
-用户选择放宽时间预算。现在每次运行只按请求数（40 次）限制，时间是 2 小时的安全上限，按时间停止时单独记为 `time_limit`。
+The user chose to relax the time budget. Each run is now limited only by request count (40), with time as a 2-hour
+safety ceiling, and a stop by time is recorded separately as `time_limit`.
 
-### 结果
+### Results
 
-两个仓库同时跑，各用满 40 次请求，耗时 73 和 78 分钟。Vuln 已验证 103/195（只用规则 42，第一轮 86），ptls 仍是 17/45。两边加起来已验证 recall 50.0%（规则 24.6%），状态正确率 80.8%，没有错判、没有错引，费用 0。一张表遇到 HTTP 500 后被跳过、最后重试，这是出错处理第一次在真实运行里触发。
+Both repositories ran at the same time, each using all 40 requests, taking 73 and 78 minutes. Vuln verified 103/195
+(rules only 42, first round 86), ptls still 17/45. Together, verified recall 50.0% (rules 24.6%), status accuracy
+80.8%, no misjudgements, no wrong citations, cost 0. One table hit an HTTP 500, was skipped and retried at the end —
+the first time the error handling fired in a real run.
 
-所以上一轮的低分确实是时间预算造成的：同样的排序，请求数够了，结果就超过第一轮。
+So the low score of the previous round really was caused by the time budget: with the same ordering and enough
+requests, the result beats the first round.
 
-### 顺带修的
+### Fixed on the way
 
-- **行号写错一位的候选不再交给人。** 模型在打印的表格里用行号做键，`baseline` 写成了第 27 行（`cpc_embeddings`）。原来代码不接受，但会把它当成可能的别名交给人。现在只要记录的名字明确是表里另一行，或者文件里有这一行自己的那一行，就算键写错：不算证据，不交给人。
-- **这样的提议要更多证据。** 跳过错行会让剩下的行看起来更干净，所以只要有一行键写错，其余行就要有 6 个不同数值相符才接受，和弱名称时一样。加了测试：3 个对的数本来够，旁边有一行读错时就不够。
-- 原有测试 `test_a_printed_row_is_named_by_its_own_line` 期望这种情况交给人，现在改为期望算键写错；这是有意的行为变化。
+- **A candidate whose row number is off by one is no longer handed to a human.** The model used the row number as a
+  key in a printed table and wrote `baseline` as line 27 (`cpc_embeddings`). The code did not accept it, but it
+  treated it as a possible alias and handed it to a human. Now, whenever the record's name is clearly another row of
+  the table, or the file holds a row of its own for this row, it counts as a wrong key: not evidence, and not shown to
+  a human.
+- **Such a proposal needs more evidence.** Skipping a wrong row makes the remaining rows look cleaner, so as soon as
+  one row has a wrong key, the other rows need 6 distinct matching numbers to be accepted, as with a weak name. A
+  test was added: 3 correct numbers were enough before, and are not enough when a neighbouring row is read wrongly.
+- The existing test `test_a_printed_row_is_named_by_its_own_line` expected this case to be handed to a human and now
+  expects it to count as a wrong key; this is an intentional behaviour change.
 
-用保存的提议重算四轮，状态一格没变；ptls 第四轮确认项 25 → 20，Vuln 不变。
+Recomputing the four rounds from the saved proposals changed not a single status; ptls's fourth-round confirmations
+went 25 → 20 and Vuln's were unchanged.
 
-### 还没做
+### Not done yet
 
-- 没有样本外结果。这四轮都在开发集上，门槛也是看着它们定的。
-- ptls 的固定轮次表需要按格子给键，门槛要先重新设计。
+- No out-of-sample result. All four rounds are on the dev set, and the thresholds were set while looking at them.
+- ptls's fixed-round table needs a key per cell, and the thresholds have to be redesigned first.
 
-## 2026-11-12 · 第六次留出测量（规则和模型）
+## 2026-11-12 · Sixth held-out measurement (rules and model)
 
-在 `agafonovartem/beyond-click-sim` 上做了 Phase 2 的第一次样本外测量。标注、抽样和指标都在任何工具输出之前写好并记了哈希，代码冻结在 f23fa44，规则和模型各跑一次。第一次打分在会话中断时被停掉，没有写出结果，于是用同一份代码重跑了一次。
+The first out-of-sample measurement of Phase 2 was done on `agafonovartem/beyond-click-sim`. Labels, sampling and
+metrics were written and hashed before any tool output, the code was frozen at f23fa44, and the rules and the model
+were each run once. The first scoring was stopped by a session interruption and wrote no result, so it was rerun with
+the same code.
 
-### 结果
+### Results
 
-313 格抽样，两次运行的判定逐格相同：已验证 5/256（2.0%），错误肯定 0，错报冲突 5。模型用满 40 次请求、查了 8 张表，提了 4 个映射，全部被拒绝，拒绝都是对的。
+A sample of 313 cells; the two runs gave identical decisions cell by cell: verified 5/256 (2.0%), false positives 0,
+false conflicts 5. The model used all 40 requests, investigated 8 tables and proposed 4 mappings, all rejected, and
+every rejection was right.
 
-### 发现了什么
+### What was found
 
-- **模型写不出这个仓库的地址。** 结果在 `aggregate_summary.json` 里，是一个按 `method` 字段区分的列表，索引里的指针是下标；模型只能用方法名写，所以一个数也查不到。CSV 的指针格式模型也是猜的。这和 ptls 的“行 × 列”键是同一类问题：提议格式不够用，而不是门槛太严。
-- **规则有错报冲突。** 一张消融表的 `none` 行没有提交记录，规则却挑了名字最像的另一行的记录，报告“数值不符”；`traits candidate only` 也挑错了。整份报告 20 条冲突全在这 5 行上，全部是错报，都没有提示人工确认。线索很明显：同一条记录被两行用了。
-- **标注的两处写法问题。** 来源只列了逐种子文件，没列同目录的汇总文件，所以自动引用核对是 0/5，人工核对 5/5 正确；行名只写了第一列，所以“字段抽取正确率”只有 52.1%。标注不改，只在评测文档里说明。
-- **规则太慢。** 这个仓库单独跑要 20 分钟左右。
+- **The model cannot write addresses for this repository.** The results are in `aggregate_summary.json`, a list
+  distinguished by the `method` field, and the pointers in the index are subscripts; the model can only write the
+  method name, so not a single number can be read. The model also guessed the CSV pointer format. This is the same
+  class of problem as ptls's "row × column" key: the proposal format is not enough, not that the thresholds are too
+  strict.
+- **The rules produced false conflicts.** The `none` row of an ablation table has no committed record, yet the rules
+  picked the record of another row with the most similar name and reported "the value does not match";
+  `traits candidate only` was also picked wrongly. All 20 conflicts in the whole report sit on these 5 rows, all are
+  false, and none asked for human confirmation. The clue is obvious: the same record was used by two rows.
+- **Two notation problems in the labels.** The sources list only the per-seed files and not the summary file in the
+  same directory, so automatic citation checking is 0/5 while manual checking is 5/5 correct; the row name only has
+  the first column, so "field extraction accuracy" is only 52.1%. The labels are not changed; it is explained in the
+  evaluation document.
+- **The rules are slow.** This repository alone takes about 20 minutes.
 
-### 还没做
+### Not done yet
 
-- 修错报冲突：一条记录已经是另一行的强匹配时，不能拿来判这一行冲突。改了以后这个仓库就转为 dev。
-- 提议格式：允许“列表里某字段等于某值的那一项”，并在工具说明里写清楚 CSV 行的指针。
-- 规则性能。
-- 用户抽查标注（`var/researchbridge/heldout6/SPOTCHECK.md`，20 格）。
+- Fix the false conflicts: when a record is already a strong match for another row, it cannot be used to call this
+  row conflicting. After that change this repository becomes dev.
+- Proposal format: allow "the item of a list whose field equals this value", and document the pointer for CSV rows.
+- Rule performance.
+- The user's spot check of the labels (`var/researchbridge/heldout6/SPOTCHECK.md`, 20 cells).
 
-## 2026-11-12 · 修错报冲突（0.7.4）
+## 2026-11-12 · Fixing the false conflicts (0.7.4)
 
-修了第六次留出测量里的 20 条错报冲突。beyond-click-sim 因此转为 dev：标注文件的 `split` 改成 `dev`，标注内容一格没动，冻结副本仍在 `heldout6/`。
+Fixed the 20 false conflicts of the sixth held-out measurement. beyond-click-sim therefore becomes dev: the `split` of
+the label file was changed to `dev`, not a single label was touched, and the frozen copy is still in `heldout6/`.
 
-### 改了什么
+### What changed
 
-一格本来要判冲突时，先看选到的记录是不是另一行的：记录和同一列另一行报告的数一致，这一行出现在记录名里的词另一行也都有，而且记录对另一行名字的符合程度不低于对这一行。三条都成立就改判证据不足，并交给人确认，说明里写出是哪一行。记录名带着这一行全部词时照样判冲突；两行写反时，每条记录都有对方没有的词，也照样判冲突。
+Before a cell is called conflicting, look at whether the selected record belongs to another row: the record agrees
+with the number another row reports in the same column, every word of this row that appears in the record name also
+appears in that other row, and the record fits the other row's name at least as well as this row's. When all three
+hold, the cell becomes insufficient evidence and is handed to a human, with the explanation naming the other row. If
+the record name carries all the words of this row it is still a conflict; when two rows are written the other way
+round, each record has a word the other lacks, so it is still a conflict.
 
-规则不会改选正确的记录，只是不再下错的结论。`traits candidate only` 的正确记录就在文件里，现在也只是证据不足。
+The rules do not start choosing the correct record; they simply stop drawing a wrong conclusion. The correct record
+for `traits candidate only` is in the file, and it is now only insufficient evidence too.
 
-### 回归怎么做的
+### How the regression was done
 
-写了一个脚本，对所有带标注的项目分别用旧代码（f23fa44 的 worktree）和新代码跑报告、跑评测、跑四个项目的变异测试，再逐条比较判定和人工确认标记。它拦下了两个过宽的版本：
+A script was written that runs the report, the evaluation and the mutation tests of four projects for every labelled
+project with the old code (a worktree at f23fa44) and with the new code, and then compares the decisions and the
+human-confirmation flags one by one. It stopped two versions that were too wide:
 
-- 第一版只比较符合程度，把 project C 植入的 `Uniform` 错误也改成了证据不足。那条记录本来就是 `Uniform` 这一行的，只是 `ROI-uniform` 恰好报告了同一个数。加了“记录带着这一行全部词就判这一行”。
-- 记录名带着这一行专有词（`mles_longformer` 里的 `longformer`）时，不能被另一行抢走。加了“这一行出现在记录里的词另一行都要有”。
+- The first version only compared how well the names fit, which also turned the planted `Uniform` error of
+  project C into insufficient evidence. That record really is the `Uniform` row's; it was only that
+  `ROI-uniform` happened to report the same number. Added "if the record carries all the words of this row, it is this
+  row's".
+- When the record name carries a word specific to this row (`longformer` in `mles_longformer`), it cannot be taken by
+  another row. Added "every word of this row that appears in the record must also appear in the other row".
 
-两种情况都写成了单元测试，共 5 个新测试，研究包测试 189 个全部通过。
+Both cases became unit tests, 5 new tests in total, and all 189 tests of the research package pass.
 
-最终版本和旧代码相比：beyond-click-sim 20 条冲突改为证据不足；ptls 1 条（见下）；其他项目的表格判定 0 变化；变异测试的数字完全相同。project B 有 2 条清单核对的结果变了，查下来是项目本身在两次运行之间有新提交和新下载，和这次修改无关。
+Compared with the old code, the final version: turned 20 conflicts of beyond-click-sim into insufficient evidence; 1
+in ptls (see below); 0 changes to the table decisions of the other projects; identical mutation numbers. Two manifest
+checks in project B changed, which turned out to be new commits and new downloads in the project itself between
+the two runs, unrelated to this change.
 
 ### ptls `results.md:21`
 
-这一格从冲突变成证据不足，起初以为是新规则太宽。查下来，旧版本对到的是 `scenario_age_pred_baselines_unsupervised.txt` 第 30 行，那是 `mles_embeddings` 的记录，这个文件里根本没有 `mles_longformer`。真实来源在 `scenario_age_pred_custom_unsupervised.txt`（`longformer_hs768_2_4`）。旧结论碰巧对，引用一直是错的。现在的结果更诚实，代价是 ptls 冲突 recall 从 53/68 降到 52/68。
+This cell went from conflicting to insufficient evidence, which at first looked like the new rule being too wide. On
+investigation, the old version matched line 30 of `scenario_age_pred_baselines_unsupervised.txt`, which is the record
+of `mles_embeddings`; that file has no `mles_longformer` at all. The real source is in
+`scenario_age_pred_custom_unsupervised.txt` (`longformer_hs768_2_4`). The old conclusion was right by coincidence and
+the citation had always been wrong. The current result is more honest, at the cost of ptls conflict recall going from
+53/68 to 52/68.
 
-### 数字
+### Numbers
 
-real/dev 2,159 格（含 beyond-click-sim）：判冲突但真值不是冲突 5 → 0，冲突 recall 76.2% → 75.4%，状态正确率 65.7% → 65.8%，错误肯定仍是 0，人工干预率 2.2% → 2.5%。这些都是样本内的。
+real/dev 2,159 cells (including beyond-click-sim): cells called conflicting whose truth is not a conflict 5 → 0,
+conflict recall 76.2% → 75.4%, status accuracy 65.7% → 65.8%, false positives still 0, human intervention rate
+2.2% → 2.5%. All in-sample.
 
-### 还没做
+### Not done yet
 
-- 提议格式：列表项按字段值寻址、CSV 行的指针、“行 × 列”组合键。
-- 规则性能（剖析正在跑）。
-- 用户抽查标注（`var/researchbridge/heldout6/SPOTCHECK.md`）。
-- 下一次样本外测量需要新的公开仓库，克隆前要用户确认。
+- Proposal format: addressing list items by field value, pointers for CSV rows, combined "row × column" keys.
+- Rule performance (a profile is running).
+- The user's spot check of the labels (`var/researchbridge/heldout6/SPOTCHECK.md`).
+- The next out-of-sample measurement needs a new public repository, and cloning needs the user's confirmation.
 
-## 2026-11-13 · 提议的地址格式（0.7.5）
+## 2026-11-13 · The proposal address format (0.7.5)
 
-第六次留出测量说明，模型读懂了文件，却写不出代码能查的地址。这一轮只改提议格式，没有调用模型。
+The sixth held-out measurement showed that the model understood the files but could not write addresses the code can
+read. This round only changed the proposal format and called no model.
 
-### 加了什么
+### What was added
 
-- 列表项、CSV 行、打印表格的行可以按名字选：`[method=x]`、`[dataset=ml-1m][negative_ratio=1]`、`[block=scores_test][name=x]`。代码把它解析成索引里的位置，必须正好选中一条。
-- `{col:列名}` 取报告同一行另一格的文字。beyond-click-sim 表 29 有 4 行都叫 `ml-1m`，靠 `m` 区分；ptls 固定轮次表两行都叫 `contrastive`，靠 `epoch` 区分，`{col:epoch:03}` 把 10 补成 `010`。
-- 键可以分几部分（`{row.run}`、`{column.field}`），每行或每列的记录可以在不同目录。
-- `cell_keys`：键同时取决于行和列，比如 ptls 的 `orig5` 和 `hs2048`。
-- `read_json` 遇到对象列表时列出每项的文字字段，模型能看到可以选的名字。
+- List items, CSV rows and rows of a printed table can be selected by name: `[method=x]`,
+  `[dataset=ml-1m][negative_ratio=1]`, `[block=scores_test][name=x]`. The code resolves this to a position in the index
+  and must select exactly one record.
+- `{col:column}` takes the text of another cell in the same report row. Table 29 of beyond-click-sim has 4 rows all
+  called `ml-1m`, told apart by `m`; the ptls fixed-round table has two rows both called `contrastive`, told apart by
+  `epoch`, and `{col:epoch:03}` pads 10 to `010`.
+- A key can have several parts (`{row.run}`, `{column.field}`), and the records of each row or column may be in
+  different directories.
+- `cell_keys`: the key depends on both the row and the column, such as `orig5` and `hs2048` in ptls.
+- When `read_json` meets a list of objects, it lists the text fields of each item, so the model can see the names it
+  may select.
 
-### 新格式的限制，以及攻击者打出来的漏洞
+### Limits of the new format, and the hole the attacker found
 
-先写了显而易见的几条：不能按数值选、不能用要读的字段选、`{col:}` 不能取要核对的列、一条记录只对应一格、各列不能读到同一个数。写测试时又发现一个：键分几部分时，如果名字按所有部分算，模型可以塞一个不参与寻址的字段（`"note": "M1 home"`）让名字对上。改成只算模板用到的部分。
+The obvious rules were written first: no selecting by value, no selecting by the field to be read, `{col:}` cannot
+take the column being verified, one record corresponds to one cell, and two columns cannot read the same number.
+While writing tests another one appeared: when a key has several parts and the name is computed from all of them, the
+model can stuff a field that takes no part in addressing (`"note": "M1 home"`) to make the name match. Changed so
+that only the parts the template uses count.
 
-然后写了攻击者：每个格子用 `cell_keys` 单独挑记录。没有错判，但 Vuln 上出现 20 条错引和 1 条错报冲突。原因是“共用的词要多个数值全部相符”这条，依据是一个键要对上一行的几个数；按格子给键时每个键只对一个数，这条防线就失效了。收紧为：格子的键只能填地址的一部分、不能换文件夹、每一行要有自己的名字。攻击者改成遵守这些规则后重跑，错引和错报都是 0。
+Then the attacker was written: it picks a record per cell using `cell_keys`. No misjudgements, but 20 wrong citations
+and 1 false conflict on Vuln. The reason is the rule "shared words need several numbers all matching", which rests on
+one key having to match several numbers of a row; with a key per cell, each key only has to match one number, so that
+line of defence fails. Tightened to: a cell key can fill only part of an address, it cannot change the folder, and
+every row must have its own name. After the attacker was changed to obey these rules and rerun, wrong citations and
+false conflicts were both 0.
 
-### 结果（离线，开发集）
+### Results (offline, dev set)
 
-- 保存的 9 次运行用新旧代码重算，判定逐条相同。
-- 手写的正确提议在 beyond-click-sim 抽样上把已验证从 5 提到 13，新增 8 格人工核对都对。表 1 仍然拒绝（记录不到一半的行）；ptls 固定轮次表 8 格都对到正确的行，但交给人确认，因为文件里没有说明 `orig5` 是 1024。
-- 测试 210 个全部通过（新增 21 个）。
+- The 9 saved runs were recomputed with the old and the new code; the decisions are identical one by one.
+- Hand-written correct proposals raised verified from 5 to 13 on the beyond-click-sim sample, and all 8 new cells
+  check out by hand. Table 1 is still rejected (the records cover less than half of the rows); the 8 cells of the
+  ptls fixed-round table all map to the right rows but are handed to a human, because nothing in the files says that
+  `orig5` is 1024.
+- All 210 tests pass (21 new).
 
-### 顺便：性能剖析
+### On the side: performance profiling
 
-beyond-click-sim 规则单独跑约 20 分钟（剖析时约 4 小时）。剖析显示 97% 的时间在 `infer_aggregate_columns` → `label_hits` → `_token_matches`，调用了 75 亿次。同一对词反复比较，缓存应该能大幅提速。这是下一项任务。
+The rules alone take about 20 minutes on beyond-click-sim (about 4 hours while profiling). The profile shows 97% of
+the time in `infer_aggregate_columns` → `label_hits` → `_token_matches`, called 7.5 billion times. The same pairs of
+words are compared over and over, so caching should speed it up a lot. That is the next task.
 
-### 还没做
+### Not done yet
 
-- 用真实模型跑一次新格式（需要用户确认发送范围）。
-- 打印表格的列名通常不含 `mean`，这类列总要人确认。
-- 规则性能。
+- Run the new format with a real model once (the scope of what is sent needs the user's confirmation).
+- Column names of printed tables usually do not contain `mean`, so such columns always need a human.
+- Rule performance.
 
-## 2026-11-13 · 规则提速（0.7.6）
+## 2026-11-13 · Speeding up the rules (0.7.6)
 
-beyond-click-sim 规则单独跑要 27 分钟。剖析显示 97% 的时间在 `infer_aggregate_columns`：每一格都要在几万条记录里数“这条记录的名字里有几个这一行的词”，`_token_matches` 被调用了 75 亿次，比较的其实是很少几对词。
+The rules alone took 27 minutes on beyond-click-sim. The profile shows 97% of the time in
+`infer_aggregate_columns`: for every cell, among tens of thousands of records, it counts "how many words of this row
+are in this record's name", and `_token_matches` was called 7.5 billion times while only a few pairs of words are
+actually compared.
 
-改了两处，结果不变：
+Two things were changed and the results are identical:
 
-- 两个词“对得上”只有三种情况：相同、单个字母是另一个词的首字母、前五个字母相同。所以每一组记录名字只需要算一次首字母集合和五字母前缀集合，之后每个词查三次集合，不再逐个比较。加了一个随机测试，4000 组词和名字上新旧两种算法结果相同。
-- 同一行的各格，候选记录的分组完全一样（只取决于这一行的词和报告），每行只算一次。
+- Two words "match" in only three ways: they are equal, one is the first letter of the other, or their first five
+  letters are equal. So each group of record names only needs one set of first letters and one set of five-letter
+  prefixes, after which each word does three set lookups instead of a comparison against every name. A randomised
+  test checks that the old and the new algorithm agree on 4,000 word/name pairs.
+- The cells of one row group their candidate records in exactly the same way (it depends only on the row's words and
+  the report), so it is computed once per row.
 
-| | 改前 | 改后 |
+| | Before | After |
 |---|---:|---:|
-| beyond-click-sim 规则单独跑 | 1,617 秒 | 125 秒 |
-| 全部案例集评测 | 3,740 秒 | 401 秒 |
+| beyond-click-sim, rules only | 1,617 s | 125 s |
+| Full case-set evaluation | 3,740 s | 401 s |
 
-两次计时都和另一组回归同时在跑，绝对值偏大，比例可信。
+Both timings were taken while another regression was running, so the absolute values are too high; the ratio is
+trustworthy.
 
-**结果不变是怎么确认的：** 旧代码（a77f394 的 worktree）和新代码分别跑了全部带标注项目的报告、评测和四个项目的变异测试。报告逐字段相同（去掉时间字段），评测 2,272 行相同，变异测试相同。project B 在两次运行之间又有新文件，第一次比较有差异；于是复制了一份去掉大文件的快照，新旧代码在同一份快照上跑，报告和变异测试都相同。
+**How "the results are identical" was confirmed:** the old code (a worktree at a77f394) and the new code each ran the
+report, the evaluation and the mutation tests of four projects for every labelled project. The reports are identical
+field by field (ignoring time fields), the evaluation's 2,272 rows are identical, and the mutation tests are
+identical. project B gained new files between the two runs, so the first comparison differed; a snapshot without
+the large files was copied and both versions were run on that same snapshot, where the report and the mutation tests
+are identical.
 
-剩下的时间主要还在同一处（大约 100 行各扫一遍候选记录）和列映射推断。再快要改索引结构，风险比收益大，先停在这里。
+The remaining time is still mostly in the same place (about 100 lines each scanning the candidate records) and in
+column-mapping inference. Going faster would mean changing the index structure, which is riskier than it is worth, so
+it stops here.
 
-## 2026-11-13 · 第五轮真实模型：新的地址格式
+## 2026-11-13 · Fifth real-model round: the new address format
 
-用户批准把 beyond-click-sim 和 ptls 发给模型，各 40 次请求。代码在 ca8e3df，两个仓库同时跑，各用约 90 分钟。
+The user approved sending beyond-click-sim and ptls to the model, 40 requests each. The code was at ca8e3df, both
+repositories ran at the same time and each took about 90 minutes.
 
-- **beyond-click-sim 已验证 5 → 18（256 格抽样）**，错误肯定 0，错报冲突 0。模型在表 3 和表 4 都写出了 `/[method={row}]/{column}`。新增 13 格逐格人工核对都对。比手写的正确提议多 5 格，因为模型还查了表 4。
-- **ptls 没有提升。** 固定轮次表模型用 `cell_keys` 和 `{col:epoch:03}` 把结构写对了，但选择器第一次用了打印表格自己的列名（`feature_name`），第二次漏了区块；`results.md` 第 6 节在选择器前多写了 `line `。代码都按设计拒绝了。
-- **反馈不够。** 模型只看到“0 个数值相符，没有记录 8”，不知道是没选中还是选中了两条。
+- **beyond-click-sim verified 5 → 18 (sample of 256 cells)**, false positives 0, false conflicts 0. In tables 3 and 4
+  the model wrote `/[method={row}]/{column}`. All 13 new cells were checked by hand and are right. That is 5 cells
+  more than the hand-written correct proposals, because the model also investigated table 4.
+- **ptls did not improve.** In the fixed-round table the model got the structure right with `cell_keys` and
+  `{col:epoch:03}`, but the first selector used the printed table's own column name (`feature_name`) and the second
+  missed the block; section 6 of `results.md` wrote `line ` before the selector. The code rejected all of them as
+  designed.
+- **The feedback is not enough.** The model only saw "0 numbers match, no records 8" and could not tell whether
+  nothing was selected or two records were.
 
-账本 385 次请求，成功 357 次，今天 86 次，费用 0。
+The ledger shows 385 requests, 357 successful, 86 today, cost 0.
 
-### 还没做
+### Not done yet
 
-- 地址解析失败时，告诉模型选中了几条记录（不说数值）。
-- 打印表格的选择器是否也接受表头里的索引名（`feature_name`）。
-- 下一次样本外测量。
+- When address parsing fails, tell the model how many records were selected (without giving values).
+- Whether the selector of a printed table should also accept the index name in the header (`feature_name`).
+- The next out-of-sample measurement.
 
-## 2026-11-16 · 地址出错时告诉模型原因（0.7.7）
+## 2026-11-16 · Telling the model why an address failed (0.7.7)
 
-第五轮里，ptls 的三个提议都写错了地址，模型只看到“0 个数值相符，没有记录 8”，不知道是没选中还是选中了两条，所以改不对。
+In the fifth round all three ptls proposals had wrong addresses, and the model only saw "0 numbers match, no records
+8"; it could not tell whether nothing was selected or two records were, so it could not fix them.
 
-现在提议的结果里多了 `why_missing`（每类问题有几格）和最多三个例子，每个例子是模型自己写的地址加上原因：
+The proposal result now carries `why_missing` (how many cells each kind of problem affects) and up to three examples,
+each being the address the model wrote plus the reason:
 
-| 类别 | 例子 |
+| Category | Example |
 |---|---|
-| 文件不存在 | `no such readable file` |
-| 写法不对 | 打印表格只认 `name` 和 `block`；选择器前面不能有别的字；CSV 里没有这一列，并列出它的列名 |
-| 一条也没选中 | 列表的文字字段有哪些；打印表格里有哪些行名 |
-| 选中了几条 | 选中了几条，分别在哪些标题下，提示加 `[block=...]` |
-| 记录不能用 | 自由文本里按位置取的数、由报告生成的文档、均值旁边的波动 |
+| The file does not exist | `no such readable file` |
+| Malformed | a printed table only accepts `name` and `block`; nothing may precede a selector; the CSV has no such column, with its column names listed |
+| Nothing selected | which text fields the list has; which row names the printed table has |
+| Several records selected | how many were selected and under which headings, with a hint to add `[block=...]` |
+| The record cannot be used | a number taken by position in free text, a document generated from the report, the spread next to a mean |
 
-原因里只出现键名、字段名、列名、区块和行名，不出现任何数值：说哪些数不一致，会引导模型去凑报告。有一个测试专门检查这一点。
+The reasons contain only key names, field names, column names, blocks and row names, never any value: saying which
+numbers disagree would guide the model towards fitting the report. One test checks exactly that.
 
-另外两处小改动：CSV 和打印表格的地址开头多一个 `/` 不再算错（含义一样）；系统提示加了一句，让模型按 `why_missing` 修改地址。
+Two small changes besides: an extra `/` at the start of a CSV or printed-table address is no longer an error (it means
+the same), and the system prompt now tells the model to fix the address according to `why_missing`.
 
-用第五轮保存的 ptls 提议离线重算，模型现在会看到：第一个固定轮次提议“打印表格只认 name 和 block”，第二个“选中了 2 行，分别在 scores_test 和 scores_valid 下，加 [block=...]”，以及“`mles_hs2048` 文件里没有 `mles_orig5__010`，这里的行名有 …”；`results.md` 第 6 节“选择器前面不能有别的字”。
+Recomputing offline with the ptls proposals saved from the fifth round, the model would now see: for the first
+fixed-round proposal "a printed table only accepts name and block", for the second "2 rows selected, under
+scores_test and scores_valid, add [block=...]", and "`mles_orig5__010` is not in the `mles_hs2048` file, whose row
+names are …"; and for section 6 of `results.md` "nothing may precede a selector".
 
-**判定不变：** 保存的 11 次运行（前四轮、第六次留出测量、第五轮）用新旧代码重算，判定逐条相同。收紧后的攻击者重跑仍然是错误肯定 0、错报冲突 0、错引 0。测试 218 个通过。
+**The decisions are unchanged:** the 11 saved runs (the first four rounds, the sixth held-out measurement and the
+fifth round) were recomputed with the old and the new code and the decisions are identical one by one. The tightened
+attacker still gives 0 false positives, 0 false conflicts and 0 wrong citations. 218 tests pass.
 
-反馈会让模型更容易找到记录，但不会让它更容易凑数：数值从不出现在反馈里，门槛也没有变。真实效果要等下一次真实运行。
+The feedback makes it easier for the model to find records, but not easier to fit numbers: values never appear in the
+feedback and the thresholds did not change. The real effect has to wait for the next real run.
 
-## 2026-11-23 · 第六轮真实模型：ptls 用带原因的反馈重跑
+## 2026-11-23 · Sixth real-model round: ptls rerun with reasoned feedback
 
-用户批准重跑 ptls，40 次请求以内。2026-11-16 跑完（代码 4483e18），今天打分。
+The user approved rerunning ptls, within 40 requests. It finished on 2026-11-16 (code 4483e18) and was scored today.
 
-- **判定没有变化：** 已验证 17/45，冲突 52/68，错误肯定 0，错报冲突 0，和只用规则、和第五轮逐字段相同。
-- **反馈改对了一处：** 固定轮次表第一次写 `feature_name`，看到原因后改成 `[block=…][name=…]`。第二次还有三处不对（下划线个数、每格的名字前缀、valid/test 区块），之后在 6 轮对话的上限停下，没有第三个提议。
-- **这张表本来就拿不到分：** 离线写出正确地址，8 格都找到记录，但报告的 `contrastive`、`hidden 1024` 和文件里的 `orig5` 没有可核对的联系，门槛仍然交给人。所以这一轮衡量不出反馈的效果。
-- **发现一个提示的缺口：** 交给人的候选没有说数值是否一致，错的区块（valid）和对的区块（test）看起来一样。
+- **The decisions did not change:** verified 17/45, conflicts 52/68, false positives 0, false conflicts 0, identical
+  field by field to rules only and to the fifth round.
+- **The feedback fixed one thing:** in the fixed-round table the model first wrote `feature_name`, saw the reason and
+  changed it to `[block=…][name=…]`. The second attempt still had three errors (number of underscores, the per-cell
+  name prefix, the valid/test block), and then it stopped at the limit of 6 conversation turns with no third proposal.
+- **This table could never score anyway:** written offline with the correct address, all 8 cells find records, but
+  the report's `contrastive`, `hidden 1024` and the file's `orig5` have no verifiable link, so the thresholds still
+  hand it to a human. This round therefore cannot measure the effect of the feedback.
+- **A gap in the hints was found:** a candidate handed to a human does not say whether the value agrees, so a wrong
+  block (valid) looks the same as the right one (test).
 
-账本 428 次请求，成功 397 次，这一轮 43 次，费用 0。没有改代码。
+The ledger shows 428 requests, 397 successful, 43 in this round, cost 0. No code was changed.
 
-### 还没做
+### Not done yet
 
-- 交给人的候选写明记录的位置、数值和是否一致（0.7.8 已做，见下一节）。
-- 最后一个提议刚收到地址原因的表，到轮数上限时再给一次修改机会；行名列表优先列出和所写名字最像的，而不是前 8 个；每个文件的原因各给一个例子（0.7.8 已做）。
-- 下一次样本外测量（需要新仓库，先要用户批准下载）。
+- For candidates handed to a human, state the record's position, the value and whether it agrees (done in 0.7.8, see
+  the next section).
+- Give one more chance to fix the address when a table's last proposal has just received address reasons and the round
+  limit is reached; list the row names closest to the written name first instead of the first 8; give one example per
+  file (done in 0.7.8).
+- The next out-of-sample measurement (a new repository is needed, and downloading it needs the user's approval).
 
-## 2026-11-23 · 交给人的提示写明记录，最后一轮的地址错误可以再改一次（0.7.8）
+## 2026-11-23 · Hints for humans state the record; a last-round address error may be fixed once (0.7.8)
 
-第六轮暴露的两个缺口，用户让我都修。
+The user asked for both gaps exposed by the sixth round to be fixed.
 
-**交给人的候选。** 以前只写模型的地址和键，错的区块和对的区块看起来一样。现在每格写明读到的记录位置、数值、按报告精度是否一致（有 ± 时也比波动），以及这个提议交给人的格子里一共几格一致；没有读到记录时也直说。并写明数值一致不能证明对应关系。这些内容只进报告给人看，不在返回给模型的结果里（有测试检查），状态不变。
+**Candidates handed to a human.** They used to show only the model's address and keys, so a wrong block and a right
+block looked the same. Now every cell states the position of the record that was read, the value, whether it agrees
+at the report's precision (the spread is compared too when there is a ±), and how many of the cells of this proposal
+that are handed to a human agree; when no record was read it says so plainly. It also states that agreeing values do
+not prove the correspondence. This content goes only into the report for people and not into the result returned to
+the model (a test checks it), and the status does not change.
 
-用手写的 ptls 固定轮次表对照：valid 区块 0/8 一致，test 区块 8/8 一致。保存的运行里也能区分：run4 的 Vuln 有一张表 2/2 一致，另一张表 0/6。
+Checked against the hand-written ptls fixed-round table: the valid block agrees 0/8, the test block 8/8. It also
+distinguishes cases in the saved runs: one Vuln table of run4 agrees 2/2 and another 0/6.
 
-**这个 0/6 查出了一处旧问题。** 报告写 `10,717 / 1,531 / 3,063`，记录正是 10717、1531、3063，却显示不一致：一格里有几个数时，抽取把千分位逗号当成分隔，拆成了 10、717、1、531、3、63（单独一个 `10,717` 没有问题）。Vuln 有 20 条主张受影响。（更正：当时只看了报告，说 beyond-click-sim 没有；全项目看有 8 格，见下一节。）这是抽取规则的问题，不是这次引入的，这次没有改；提示里加上了实际比较的报告数字（“和报告的 10 按报告精度不一致”），人能看出拆错了。
+**That 0/6 exposed an old problem.** The report writes `10,717 / 1,531 / 3,063` and the record holds exactly 10717,
+1531, 3063, yet it showed disagreement: when a cell holds several numbers, extraction took the thousands separator as
+a delimiter and split it into 10, 717, 1, 531, 3, 63 (a single `10,717` is fine). 20 claims in Vuln are affected.
+(Correction: at the time only the report was looked at and beyond-click-sim was said to be unaffected; across the
+whole project there are 8 cells, see the next section.) This is a problem in the extraction rules, not something
+introduced now, and it was not changed here; the hint now includes the report number actually compared ("does not
+agree with the report's 10 at the report's precision"), so a person can see the split went wrong.
 
-**最后一轮的反馈。**
+**Feedback in the last round.**
 
-- 最后两轮里的提议因为地址没读到记录被拒（文件不存在、写法不对、没选中、选中几条），多给一轮改地址。每张表最多一次，仍受 3 个提议和总请求数限制。数值不符、已接受、太早的提议都不给：多给一轮会引导模型凑数。
-- 例子以前每类只给一个，现在先每类一个，再按文件补，最多 4 个。
-- 打印表格没选中时，按所选区块列出和所写名字最接近的行名，而不是按字母前 8 个；区块名写错时列出有哪些区块；JSON 的键也按接近程度排。
+- A proposal made in the last two rounds that is rejected because its address read no record (file does not exist,
+  malformed, nothing selected, several selected) gets one extra round to fix the address. At most once per table, still
+  inside the 3 proposals and the total request count. Not granted for a numeric mismatch, an accepted proposal or a
+  proposal made too early: an extra round would guide the model towards fitting numbers.
+- Examples used to be one per category; now one per category first, then per file, at most 4.
+- When nothing is selected in a printed table, the row names closest to the written name are listed for the selected
+  block instead of the first 8 alphabetically; when the block name is wrong, the available blocks are listed; JSON
+  keys are ordered by closeness too.
 
-用第六轮的第二个提议离线重算，四个文件各有一个例子，排第一的分别是 `mles_orig5__010`、`mles_hs2048__010`、`mles_softmax6__010`、`mles_softmax5_3_h2048__010`，正是该写的名字。它选了 valid 区块这一点仍然不会告诉它：说出来就要比较数值。
+Recomputing offline with the second proposal of the sixth round, each of the four files gets one example, and the
+first is respectively `mles_orig5__010`, `mles_hs2048__010`, `mles_softmax6__010` and `mles_softmax5_3_h2048__010` —
+exactly the names that should be written. That it chose the valid block is still not told to it: saying so would mean
+comparing values.
 
-**判定不变：** 保存的 11 次有提议的运行（run1–run6 和第六次留出；另有一份是 run1 Vuln 的副本）用旧代码（2901417）和新代码重算，所有发现除了候选提示的文字外逐字段相同，每个提议的接受与否和计数相同。攻击脚本随临时目录清掉了，没有重跑；门槛的判断没有改动，提议上限也没有变。测试 228 + 42 通过。没有调用模型。
+**The decisions are unchanged:** the 11 saved runs with proposals (run1–run6 and the sixth held-out run; one more is
+a copy of run1 Vuln) were recomputed with the old code (2901417) and the new code, and every finding is identical
+field by field except the text of the candidate hints; each proposal's acceptance and counts are identical. The
+attack script was removed with the temporary directory and was not rerun; the threshold logic did not change and
+neither did the proposal limit. 228 + 42 tests pass. No model was called.
 
-新的反馈还没有用真实模型验证，而且固定轮次表验证不了它的效果，需要一个名称能对上的项目。
+The new feedback has not been verified with a real model, and the fixed-round table cannot verify its effect; a
+project whose names do line up is needed.
 
-### 还没做
+### Not done yet
 
-- 抽取：一格里有几个数时，千分位逗号不能当分隔（0.7.9 已做，见下一节）。
-- 下一次样本外测量（需要新仓库，先要用户批准下载）。
+- Extraction: when a cell holds several numbers, a thousands separator must not be taken as a delimiter (done in
+  0.7.9, see the next section).
+- The next out-of-sample measurement (a new repository is needed, and downloading it needs the user's approval).
 
-## 2026-11-24 · 千分位逗号（0.7.9）
+## 2026-11-24 · Thousands separators (0.7.9)
 
-一个逗号有三种意思，以前分不清：
+A comma had three meanings and they could not be told apart:
 
-| 单元格 | 以前 | 现在 |
+| Cell | Before | Now |
 |---|---|---|
-| `10,717 / 1,531 / 3,063` | 10、717、1、531、3、63 | 10717、1531、3063 |
-| `2,902 (wall-time limit)` | 2、902 | 2902 |
-| `2,000次 …` | 2、0 | 不抽取，列为未检查 |
-| `0,1,2`（种子） | 12 | 不抽取，列为未检查 |
-| `0.91, 0.82`、`.7696，错3` | 两个数 | 不变 |
+| `10,717 / 1,531 / 3,063` | 10, 717, 1, 531, 3, 63 | 10717, 1531, 3063 |
+| `2,902 (wall-time limit)` | 2, 902 | 2902 |
+| `2,000 times …` | 2, 0 | not extracted, listed as not checked |
+| `0,1,2` (seeds) | 12 | not extracted, listed as not checked |
+| `0.91, 0.82`, `.7696, wrong 3` | two numbers | unchanged |
 
-规则：一到三位数字后面跟若干组正好三位数字，才当千分位（首位不是 0，前后不能还连着别的逗号和数字）。纯整数、逗号相连的格（种子、层数）是设定，不是测量值，列为未检查，也不并进行名。
+The rule: one to three digits followed by several groups of exactly three digits counts as a thousands separator (the
+first digit is not 0, and it must not be joined to other commas and digits before or after). A cell of pure integers
+joined by commas (seeds, layer counts) is a setting, not a measurement; it is listed as not checked and not merged
+into the row name.
 
-**`0,1,2` 是写测试时发现的。** 单个数字的那条规则直接删掉所有逗号。beyond-click-sim 有 107 格种子被读成 12。第一次修改把它拆成 0、1、2 三条主张，结果多出 68 项要人确认（被对到 `negative_ratio` 列），只是噪声，所以改为列出不检查。第二次修改又把它并进了行名，由逐格比较发现后修掉。
+**`0,1,2` was found while writing tests.** The single-digit rule simply removed all commas. 107 seed cells of
+beyond-click-sim were read as 12. The first fix split them into three claims 0, 1, 2, which produced 68 extra items
+for human confirmation (matched to the `negative_ratio` column), pure noise, so it was changed to list them as not
+checked. A second change merged them into the row name again, which the per-cell comparison caught and which was then
+fixed.
 
-**影响（新旧代码对比，所有带标注的项目）：**
+**Impact (old code against new, all labelled projects):**
 
-- 抽取：beyond-click-sim 变了 8 格千分位和 107 格种子，Vuln 5 格，project A 1 格；其他项目一条主张都没变。
-- beyond-click-sim 的一份汇总（不在标注的报告里）：旧的拆分造成 **4 条错报冲突**（把 34、42、46、52 对到了 `movie_id`），现在没有了；4 个失败行数 0 由证据不足变为已验证（`qwen_failed_rows`）；其余 12 个数对到了正确的列，但同名的行有几条记录，交给人。
-- Vuln：只用规则多验证 2 格（测试集行数 3,063 和 3,390）。**数值对，但引用的不是最直接的来源**：它引用 `holm_confirmatory_family.json` 的 `n_paired`（配对检验的样本数），不是数据清单。标注按整格算，另外两个数没有验证，所以评测里不计。
-- 保存的 12 份运行重算：共有的单元格判定一条没变。run2 Vuln 有一个提议以前被拒（拆错的数对不上），现在接受（6 个数全部相符），新增 4 个数引用 `DATA_SHA256.json`，和标注一致，另外 2 个规则已先验证；那 3 项假的待确认也没有了。
-- 带标注的评测所有指标不变（除耗时），Vuln 变异测试 250 个注入错误的结果不变。测试 233 + 42 通过。没有调用模型，标注没有改。
+- Extraction: beyond-click-sim changed 8 thousands-separator cells and 107 seed cells, Vuln 5 cells, project A 1
+  cell; not a single claim changed in the other projects.
+- A summary of beyond-click-sim (not among the labelled reports): the old splitting caused **4 false conflicts**
+  (34, 42, 46, 52 matched to `movie_id`), which are gone now; 4 failed-row counts of 0 went from insufficient
+  evidence to verified (`qwen_failed_rows`); the other 12 numbers map to the right columns, but the same-named rows
+  have several records, so they are handed to a human.
+- Vuln: rules only verify 2 more cells (test-set row counts 3,063 and 3,390). **The values are right, but the cited
+  source is not the most direct one:** it cites `n_paired` of `holm_confirmatory_family.json` (the sample size of the
+  paired test) instead of the data manifest. The labels count the whole cell, and the other two numbers are not
+  verified, so it does not count in the evaluation.
+- The 12 saved runs recomputed: not a single decision changed for the cells they share. One proposal of run2 Vuln
+  used to be rejected (the wrongly split numbers did not match) and is now accepted (all 6 numbers match), adding 4
+  numbers citing `DATA_SHA256.json`, consistent with the labels, while the other 2 were already verified by the
+  rules; the 3 bogus pending confirmations are gone as well.
+- Every metric of the labelled evaluation is unchanged (except timings), and the results of Vuln's mutation testing
+  with 250 injected errors are unchanged. 233 + 42 tests pass. No model was called and no label was changed.
 
-留着的歧义：`120,130` 这种每项正好三位的列表仍会当成一个数，和单独一格时的读法一致。
+An ambiguity is kept: a list such as `120,130` where every item is exactly three digits is still read as one number,
+consistent with how a single such cell is read.
 
-### 还没做
+### Not done yet
 
-- 下一次样本外测量（需要新仓库，先要用户批准下载）。
+- The next out-of-sample measurement (a new repository is needed, and downloading it needs the user's approval).
 
+## 2026-12-04 · Seventh held-out measurement (0.7.9, rules only)
 
-## 2026-12-04 · 第七次留出测量（0.7.9，只用规则）
+A new repository, `CanYouImag/WebLogin_Anomaly_Detection` (`bf62ac2`, AGPL-3.0, 804 KB), was cloned with the user's
+approval. The reasons for choosing it and the alternatives are written in
+`var/researchbridge/heldout7/SELECTION.md`: in list order, it is the first candidate that passed the metadata
+screening.
 
-新仓库 `CanYouImag/WebLogin_Anomaly_Detection`（`bf62ac2`，AGPL-3.0，804 KB），用户批准克隆。选它的理由和备选写在 `var/researchbridge/heldout7/SELECTION.md`：按列表顺序，第一个通过元数据筛选的候选。
+The order was: write the preregistration first (code frozen at c5733a9), then list the cells with my own script
+(`cells.json`, 59 cells), then write the labels by looking directly at the logs, the CSV and `src/`
+(`labels/_build_weblogin.py`), record the hashes of both files, and only then run the rules, once. No model was
+called: uploading this repository was not approved.
 
-顺序：先写预注册（代码冻结在 c5733a9），再用自己的脚本列出格子（`cells.json`，59 格），然后直接查日志、CSV 和 `src/` 写标注（`labels/_build_weblogin.py`），记下两份文件的哈希，最后才运行规则，只跑一次。没有调用模型：这个仓库没有批准上传。
+Results (details in the "seventh held-out measurement" section of the evaluation document):
 
-结果（详见评测文档“第七次留出测量”）：
+- Verified 8/31, false positives 0/28, every citation correct.
+- Conflict recall 0/7, false conflicts 1.
+- Status accuracy 27.1%.
 
-- 已验证 8/31，错误肯定 0/28，引用全部正确。
-- 冲突 recall 0/7，错报冲突 1。
-- 状态正确率 27.1%。
+**The false conflict (`Plain MLP`):** when picking records by name, `MLP` also matched `MLP-TwoStage` and `MVT-MLP`,
+so 15 records were averaged together. The records of those two models were already used by two other rows of the same
+table.
 
-**错报冲突（`Plain MLP`）**：按名字挑记录时 `MLP` 也匹配到了 `MLP-TwoStage` 和 `MVT-MLP`，15 条记录一起算均值。这两个模型的记录已经被同一张表的另外两行用掉了。
+**The baseline has 14 insufficient-evidence cells**, for two reasons:
 
-**基线 14 格证据不足**，有两个原因：
+- Name aliases: `XGBoost`/`XGB`, `Random Forest`/`RF`.
+- The leading integer index and the `dataset` column of a pandas summary table were taken as the row name.
 
-- 名字别名：`XGBoost`/`XGB`、`Random Forest`/`RF`。
-- pandas 汇总表开头的整数索引和 `dataset` 列被当成了行名。
+**All 7 real conflicts are in the paper's dataset statistics table:**
 
-**7 格真实冲突都在论文的数据集统计表**：
+- The sample and feature counts of UNSW disagree with the logs.
+- The minimum class share and the imbalance ratio of CIC take the test-set counts for the whole set.
 
-- UNSW 的样本数和特征数与日志不符。
-- CIC 的最小类占比和不平衡比把测试集计数当成了全集计数。
+A small problem was also seen: `\&` in a LaTeX cell was taken as a column separator, so the numbers of the two
+`Duration \& Counts` rows landed in column 3.
 
-另外看到一个小问题：LaTeX 单元格里的 `\&` 被当成列分隔，`Duration \& Counts` 那两行的数落到了第 3 列。
+No rule has been changed yet. Once they are, this repository becomes dev.
 
-还没有改任何规则。改了之后这个仓库转为 dev。
+## 2026-12-06 · A mean uses only this row's own records (0.7.10)
 
-## 2026-12-06 · 均值只用这一行自己的记录（0.7.10）
+Fixed the false conflict of the seventh held-out measurement (`Plain MLP`). WebLogin becomes dev and there is
+currently no held-out set.
 
-修第七次留出测量的错报冲突（`Plain MLP`）。WebLogin 转为 dev，目前没有留出集。
+`locate._aggregate_groups` gained `_one_row_name`. When records with different names appear in the same file (digits
+are wildcarded by the group-key rule, so `seed42` and `seed123` count as one name), only the name that carries no
+words beyond the row name is kept; when there is none or several, the group is discarded. Only names are looked at,
+never values.
 
-`locate._aggregate_groups` 新增 `_one_row_name`。同一个文件里出现不同名字的记录时（数字按组键的规则通配，`seed42` 和 `seed123` 算同一个名字），只保留不带行名以外词的那个名字；没有或者有几个时，这一组作废。只看名字，不看数值。
+The first tests used JSON and both the old and the new code passed, which shows the problem was not reproduced: in
+JSON the model name is part of the path, so the records are already grouped. After switching to printed logs, the old
+code gave the same false report on two tests.
 
-一开始的测试用 JSON，新旧代码都通过，说明没有复现问题：JSON 里模型名是路径的一部分，本来就分组了。改成打印日志后，旧代码在两个测试上给出同样的错报。
+Results:
 
-结果：
+- WebLogin verified 8 → 13/31, false conflicts 1 → 0, status accuracy 27.1% → 35.6%. The 5 new cells were checked one
+  by one and all cite that model's own 5 rows.
+- The results of the other 35 labelled projects are unchanged row by row.
+- Vuln mutation testing unchanged; WebLogin mutation testing injected 121 errors with 0 escapes.
+- 236 + 42 tests pass.
 
-- WebLogin 已验证 8→13/31，错报冲突 1→0，状态正确率 27.1%→35.6%。新增 5 格逐条核对，都引用了该模型自己的 5 行。
-- 其他 35 个带标注项目的结果逐条不变。
-- Vuln 变异测试不变；WebLogin 变异测试注入错误 121 个，逃逸 0。
-- 测试 236 + 42 通过。
+### Not done yet
 
-### 还没做
+- Aliases (`XGBoost`/`XGB`, `Random Forest`/`RF`) and the index column of pandas summary tables being taken as the
+  row name leave 9 more baseline cells in WebLogin as insufficient evidence.
+- The escaped `\&` in LaTeX being taken as a column separator.
+- The next out-of-sample measurement needs a new repository, and cloning needs the user's approval first.
 
-- 别名（`XGBoost`/`XGB`、`Random Forest`/`RF`）和 pandas 汇总表的索引列被当成行名，WebLogin 还有 9 格基线因此证据不足。
-- LaTeX 里转义的 `\&` 被当成列分隔。
-- 下一次样本外测量需要新仓库，克隆前先要用户批准。
+## 2026-12-06 · pandas summary tables and model abbreviations (0.7.11)
 
-## 2026-12-06 · pandas 汇总表和模型缩写（0.7.11）
+Two problems left by 0.7.10 were handled, both in `locate.py`:
 
-处理 0.7.10 留下的两个问题，都在 `locate.py`：
+- `_aligned_row`: a row that starts with pandas's default integer index (one more word than the column names, the
+  first word a leading integer, the second word not a number) is read without that row number.
+- `tokens`: `ABBREVIATIONS` expands `xgb`, `lgbm`/`lgb`, `rf`, `logreg` into their full words. Only abbreviations are
+  expanded, full names are not changed, and `lr` is not included.
 
-- `_aligned_row`：pandas 默认整数索引开头的行（词数比列名多一个、第一个词是行首整数、第二个词不是数），去掉这个行号再读。
-- `tokens`：`ABBREVIATIONS` 把 `xgb`、`lgbm`/`lgb`、`rf`、`logreg` 展开成全称的词。只展开缩写，不改全称；不收 `lr`。
+Results (WebLogin, dev, in-sample):
 
-结果（WebLogin，dev，样本内）：
+- Verified 13 → 25/31, false positives 0, false conflicts 0, all 25 checkable citations correct, status accuracy
+  35.6% → 55.9%.
+- The other 35 labelled projects are unchanged row by row.
+- Vuln mutation testing unchanged; WebLogin injected 196 errors with 0 escapes.
+- 239 + 42 tests pass.
 
-- 已验证 13→25/31，错误肯定 0、错报冲突 0，可核对引用 25 条全对，状态正确率 35.6%→55.9%。
-- 其他 35 个带标注项目逐条不变。
-- Vuln 变异测试不变；WebLogin 注入错误 196 个，逃逸 0。
-- 测试 239 + 42 通过。
+### Not done yet
 
-### 还没做
+- The paper's dataset statistics table: candidates were found for the sample and feature counts, but the column
+  correspondence cannot be inferred and the ratios need computing. None of the 7 real conflicts was found.
+- `MVT-Proto` is in another file, and the rules lock onto the file that holds the other rows of the same table.
+- The escaped `\&` in LaTeX being taken as a column separator.
+- The next out-of-sample measurement needs a new repository, and cloning needs the user's approval first.
 
-- 论文数据集统计表：样本数、特征数找到了候选但推断不出列的对应关系，比例需要推算。7 格真实冲突一格都没发现。
-- `MVT-Proto` 在另一个文件里，规则锁定在同一张表另外几行所在的文件。
-- LaTeX 里转义的 `\&` 被当成列分隔。
-- 下一次样本外测量需要新仓库，克隆前先要用户批准。
+## 2026-12-07 · Eighth held-out measurement (0.7.11, rules only)
 
+The new held-out repository is `bharqav/mini-jepa` (`f821b50`, MIT). In the order of `heldout6/screen_results.txt` it
+is the first candidate meeting `heldout6/criteria.md`. The user approved before cloning; the code in the repository is
+not run.
 
-## 2026-12-07 · 第八次留出测量（0.7.11，只用规则）
+- Preregistration: `var/researchbridge/heldout8/PREREGISTERED.md`. Only `docs/experiments.md` is checked, 151 cells, no
+  sampling. One correction was added before labelling: a continuous quantity printed without decimals counts as
+  agreeing when it is equal after rounding; a setting that exists only in the configuration is insufficient evidence.
+- Labels: `var/researchbridge/labels/_build_mini_jepa.py`, with the truth taken from the JSON and CSV committed under
+  `results/` (means and sample standard deviations of the per-seed CSVs, benchmarks converted from seconds to
+  milliseconds). The result is 146 verifiable cells, 5 insufficient evidence, 0 conflicts. The hashes were frozen
+  before the tool ran.
+- The rules ran once at 688378b, with no model run: sending this repository to a model was not approved.
 
-新留出仓库 `bharqav/mini-jepa`（`f821b50`，MIT）。按 `heldout6/screen_results.txt` 的顺序，它是第一个满足 `heldout6/criteria.md` 的候选。克隆前用户已批准；仓库里的代码不运行。
+Results:
 
-- 预注册：`var/researchbridge/heldout8/PREREGISTERED.md`。只核对 `docs/experiments.md`，151 格，不抽样。标注前补了一条修正：不带小数打印的连续量，四舍五入后相等就算一致；只在配置里的设置算证据不足。
-- 标注：`var/researchbridge/labels/_build_mini_jepa.py`，真值来自 `results/` 下提交的 JSON 和 CSV（逐种子 CSV 的均值和样本标准差，基准测试从秒换算到毫秒）。结果是 146 格可核实、5 格证据不足、0 格冲突。哈希冻结在工具运行之前。
-- 规则在 688378b 上只跑一次，没有模型运行：这个仓库没有批准发给模型。
+- Verified 39/146.
+- False positives 0/5, false conflicts 0.
+- Citations 39/39 correct, also checked by hand.
+- Extraction recall 86.1%; the 21 cells that were not extracted are all listed under "not extracted".
+- F106 and F110 selected the records of another row; the rules called them insufficient evidence and asked for human
+  confirmation instead of calling a conflict.
 
-结果：
+The main reasons for what was missed:
 
-- 已验证 39/146。
-- 错误肯定 0/5，错报冲突 0。
-- 引用 39/39 正确，手工也核对过。
-- 抽取召回 86.1%，没抽到的 21 格都列在“未抽取”里。
-- F106、F110 选到了另一行的记录，规则判证据不足并提示人工确认，没有判冲突。
+1. The row names of set 8 are built from two columns, "task + representation", and the records are stored in two
+   levels as well, while column inference recognises only one wildcard level (44 cells).
+2. Numbers with units or in scientific notation were not extracted: `12.98 s`, `28.0 ms / 41.0 ms`, `questions/s`,
+   `MB`, `2.4e-6` (20 cells).
+3. Set 10 writes two numbers per cell, the records of each row are in a different file, and the row names and keys do
+   not match either (16 cells).
+4. The baseline of the main result sits under another object of the same file.
+5. The `,` and `—` of empty cells were merged into the row name.
 
-漏掉的主要原因：
+The rules have not been changed on the basis of this, so mini-jepa is still held out.
 
-1. 第 8 集的行名由“任务 + 表示”两列拼成，记录也按两级存，而列推断只认一个通配级（44 格）。
-2. 带单位或用科学计数法的数没有抽取：`12.98 s`、`28.0 ms / 41.0 ms`、`questions/s`、`MB`、`2.4e-6`（20 格）。
-3. 第 10 集一格写两个数，每行的记录在不同文件里，行名和键也对不上（16 格）。
-4. 主结果的基线在同一个文件的另一个对象下。
-5. 空单元格的 `,` 和 `—` 被并进了行名。
+## 2026-12-07 · Two-level row names (0.7.12)
 
-还没有据此修改规则，所以 mini-jepa 目前仍是留出集。
+The user chose the category missed most often in the eighth held-out measurement: the two-level "task + representation"
+row names of set 8. mini-jepa therefore becomes dev, and there is currently no held-out set.
 
-## 2026-12-07 · 两级行名（0.7.12）
+- `claims.py`: when a row has two or more name cells, the first cell is recorded as `block`.
+- `locate.infer_column_maps` → `_block_maps`: when inference for the whole column fails, each block is inferred
+  separately, and it is adopted only if at least two blocks succeed. The key is `(table, col, block)` and lookups go
+  through `column_map` as usual.
+- `locate.claim_tokens` adds the whole word with hyphens removed (`hyphen_joined`); in `names_row` a hyphen-joined
+  number can be satisfied by the whole word.
+- `locate.better_named_elsewhere` / `row_entries`: when another file in the same directory has the same field, matches
+  at least one more whole word, and is the only file that can do so, that file is used instead when the value agrees;
+  when it disagrees, the cell is insufficient evidence and a human is asked, and the inferred file's records are not
+  used either. Only whole words are counted.
+- `mutation._alter_source` now alters the record that is actually read.
 
-用户选了第八次留出测量里漏得最多的一类：第 8 集的“任务 + 表示”两级行名。mini-jepa 因此转为 dev，目前没有留出集。
+Two mistakes along the way (plus two more from later versions):
 
-- `claims.py`：一行有两格以上名字时，第一格记为 `block`。
-- `locate.infer_column_maps` → `_block_maps`：整列推断失败时，每个分块单独推断，至少两个分块成功才采用。键是 `(table, col, block)`，查找统一走 `column_map`。
-- `locate.claim_tokens` 加上连字符去掉后的整词（`hyphen_joined`）；`names_row` 里连字符连着的数字可以由整词满足。
-- `locate.better_named_elsewhere` / `row_entries`：同一目录下另一个文件里有同一字段、多对上至少一个整词、只有一个文件做得到时，数值一致就改用那个文件；不一致就判证据不足并提示人工确认，也不用推断文件的记录。只数整词。
-- `mutation._alter_source` 改检查实际读的那条记录。
+1. The first version treated a single letter as a first letter in the "another file" comparison, so the `b` of `STS-B`
+   matched `bidir` and the causal and frozen rows of STS-B were switched to the bidir file and called insufficient
+   evidence. Not a wrong decision, but wrong. Fixed by counting whole words only, with a test.
+2. The mutation tool altered the record in the inferred file, so for rows that switched to another file it altered the
+   wrong place and produced 20 fake escapes.
+3. The second version did not restrict the directory and also allowed conflicts. 12 cells of beyond-click-sim (the
+   MAE/RMSE of lines 148, 151, 155) moved from the inferred qwen36_27b comparison experiment to a qwen3_8b ablation
+   file in another directory and were called conflicting. Now only the same directory is looked at, and it can only
+   confirm, never produce a conflict.
+4. The third version fell back to the inferred file when the better-named file disagreed, and mutation testing produced
+   6 escapes: changing a `bidirectional JEPA` cell to the causal row's number matched the causal record in the
+   inferred file exactly. That case is now insufficient evidence with a request for human confirmation.
 
-过程中的两个错误：
+Results are in the "0.7.12" section of EVALUATION.md.
 
-1. 第一版在“另一个文件”的比较里把单个字母当首字母，`STS-B` 的 `b` 对上了 `bidir`，STS-B 的 causal 和 frozen 两行被换到 bidir 文件，判成证据不足。没有判错，但是错的。只数整词后修好，加了测试。
-2. 变异工具改的是推断文件里的记录，对改用另一个文件的行改错了地方，跑出 20 个假逃逸。
-3. 第二版不限目录，也允许判冲突。beyond-click-sim 的 12 格（第 148、151、155 行的 MAE/RMSE）从推断到的 qwen36_27b 对比实验换到了另一个目录里 qwen3_8b 消融实验的文件，判成冲突。现在只看同一目录，而且只能证实、不能判冲突。
-4. 第三版在名字更符合的文件不一致时退回推断文件，变异测试出了 6 个逃逸：把 `bidirectional JEPA` 的格子改成 causal 那一行的数，推断文件里 causal 的记录正好对上。现在这种情况判证据不足并提示人工确认。
+### Not done yet
 
-结果见 EVALUATION.md“0.7.12”一节。
+- Continuous quantities printed without decimals such as `effective rank` (165 against 165.46) still require exact
+  equality.
+- Numbers with units or scientific notation (20 cells), set 10 with two numbers per cell and one file per row
+  (16 cells), and the baseline of the main result under another object.
+- The 7 real conflicts in WebLogin's paper dataset statistics table.
+- The next out-of-sample measurement needs a new repository, and cloning needs the user's approval first.
 
-### 还没做
+## 2026-12-10 · Numbers with units and "metric | value" tables (0.7.13)
 
-- `effective rank` 这类不带小数打印的连续量（165 对 165.46）仍要求完全相等。
-- 带单位或科学计数法的数（20 格），一格两数、每行一个文件的第 10 集（16 格），主结果基线在另一个对象下。
-- WebLogin 论文数据集统计表的 7 格真实冲突。
-- 下一次样本外测量需要新仓库，克隆前先要用户批准。
+The user asked for fully autonomous, careful progress. This round took the second most-missed category of mini-jepa:
+numbers with units (20 cells).
 
-## 2026-12-10 · 带单位的数和“指标 | 值”表（0.7.13）
+- `claims.py`:
+  - `_with_units` / `UNIT_CELL` read numbers with units, possibly several separated by `/`; `unit_scale` fixes the
+    initial scale for comparison.
+  - `_first_number` recognises scientific notation.
+  - `_unit_measurement`: only a decimal or several numbers end the row name; an integer with a unit still counts as a
+    name.
+  - `_row_parts` names the parts of a cell by the row name (`part_row`).
+  - A cell with a single number no longer carries a `[1]` suffix or the `cell`/`part` fields.
+- `locate.py`:
+  - `infer_keyed_rows` / `_keyed_hits`: vote per file, and each row looks for the field whose key name fits best.
+  - `unit_scales` / `key_unit` handle unit conversion (`per_s` computes a rate).
+  - `_column_words` uses the header to pick the field, except for `GENERIC_HEADERS`.
+  - `scale_options` gained `us`.
+- `verify.check_keyed_cell`: the decision. A conflict requires the row name and the header to match in full.
+- `mutation`: `_infer_rest` also infers this kind of table, and altering a result file alters the field such cells
+  actually read.
 
-用户要求完全自主、细致地推进。这一轮先做 mini-jepa 漏得第二多的一类：带单位的数（20 格）。
+A problem found during regression: the first version let row names that are only numbers (seeds 42, 43, 44) take
+part, and ignored the header, which produced 6 false conflicts on Vuln (comparing F1 against `detector_seed`). Now
+numeric row names do not take part, the header helps pick the field, and a conflict additionally requires the header
+to match in full.
 
-- `claims.py`：
-  - `_with_units` / `UNIT_CELL` 读带单位的数，可以是几个用 `/` 隔开的数；`unit_scale` 定比较时的初始尺度。
-  - `_first_number` 认科学计数法。
-  - `_unit_measurement`：只有小数或几个数才结束行名，整数加单位照旧算名字。
-  - `_row_parts` 按行名给一格里的各部分起名（`part_row`）。
-  - 只有一个数的格子不再带 `[1]` 后缀和 `cell`/`part` 字段。
-- `locate.py`：
-  - `infer_keyed_rows` / `_keyed_hits`：按文件投票，每行找键名最符合的字段。
-  - `unit_scales` / `key_unit` 负责单位换算（`per_s` 算速率）。
-  - `_column_words` 用表头挑字段，`GENERIC_HEADERS` 除外。
-  - `scale_options` 加了 `us`。
-- `verify.check_keyed_cell`：判定。冲突要求行名和表头都全部对上。
-- `mutation`：`_infer_rest` 也推断这类表，改结果文件时改的是这类格子实际读的字段。
+The "whole-column swap" of mutation testing used to count cells that have nothing to swap. In the efficiency table, a
+row with a single number has no second part, so those cells' values did not change yet were recorded as "still
+verified after the swap", adding 32 cells. Now only cells whose value really changed are counted.
 
-回归时发现的问题：第一版让只有数字的行名（种子 42、43、44）参与，而且不看表头，Vuln 出了 6 条错报冲突（拿 F1 去比 `detector_seed`）。现在数字行名不参与，表头参与挑字段，判冲突还要求表头全部对上。
+Results are in the "0.7.13" section of EVALUATION.md.
 
-变异测试的“整列互换”原来把没有可换对象的格子也算进去了。在效率表里，只有一个数的行没有第二部分，这些格子数值没变，却被记成“互换后仍已验证”，多出 32 格。现在只算数值真的变了的格子。
+### Not done in this round
 
-结果见 EVALUATION.md“0.7.13”一节。
+- Set 10: the row names (`frozen target, unanchored`, `anchored`) do not contain the key `jepa` of the records, and
+  which file should be used is only knowable by reading the body text. Such a table suits a model proposal, not
+  another word-matching rule.
+- The baseline of the main result: the key name concatenates row and column (`majority_choice`), and words such as
+  `acc` against `accuracy` and `(frozen)` do not match. At most 3 more cells, which is not worth the risk of new
+  name-matching rules.
 
-### 这一轮不做的
+## 2026-12-10 · Continuous quantities printed as integers (0.7.14)
 
-- 第 10 集：行名（`frozen target, unanchored`、`anchored`）不含记录里的键 `jepa`，该用哪个文件要读正文才知道。这种表适合交给模型提议，不适合再加词匹配规则。
-- 主结果的基线：键名把行和列拼在一起（`majority_choice`），而且 `acc` 对 `accuracy`、`(frozen)` 这些词对不上，最多多 3 格，不值得冒新的名字匹配风险。
-
-## 2026-12-10 · 打印成整数的连续量（0.7.14）
-
-- `locate._rounds_to`：整数格从 100 起按四舍五入比较，小于 100 仍须完全相等（评分 3 对 3.3715 的教训）。
-- mini-jepa 已验证 90→104/146。全部案例集只有这 14 格变化，变异测试逃逸不变。
-- 第一次跑全量评测是在代码副本目录里，找不到标注目录，只评了合成案例；改在仓库目录重跑。
-- 没做第 10 集（行名和文件名对不上）和 WebLogin 数据集统计表（需要转置表判冲突，和现有设计冲突）。在 dev 集上继续补洞的收益越来越小，下一步应该是新的留出测量，克隆需要用户批准。
+- `locate._rounds_to`: an integer cell is compared with rounding from 100 upwards, while below 100 it must still be
+  exactly equal (the lesson of the score 3 against 3.3715).
+- mini-jepa verified 90 → 104/146. Across the whole case set only these 14 cells changed, and mutation escapes are
+  unchanged.
+- The first full evaluation was run in a copy of the code, where the label directory could not be found, so only the
+  synthetic cases were scored; it was rerun in the repository directory.
+- Set 10 (row names and file names do not match) and the WebLogin dataset statistics table (it would need transposed
+  tables to produce conflicts, which conflicts with the current design) were not done. Patching holes on the dev set
+  has less and less to give; the next step should be a new held-out measurement, and cloning needs the user's
+  approval.
