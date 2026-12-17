@@ -1,43 +1,117 @@
 # ResearchBridge
 
-Research evidence and reproducibility checks. Given a local research directory, ResearchBridge links the concrete
-claims in a report to the actual run records behind them, checks that link with deterministic tools, and writes a
-Markdown/JSON report in which every conclusion points back to a file and a position.
+Read-only verification of research claims against the run records in a local project directory.
 
-**Read-only.** It never writes into the research directory, and by default it calls no external model.
+ResearchBridge reads the reports in a research directory, extracts the concrete claims they make, links each claim to
+the run records that are supposed to support it, checks that link with deterministic tools, and writes a Markdown/JSON
+report in which every conclusion points back to a file and a position.
+
+**It never writes into the research directory, and by default it calls no external model.** The same input always gives
+the same report.
 
 - Development log: [docs/researchbridge/DEVLOG.md](docs/researchbridge/DEVLOG.md)
-- Evaluation method, labelling rules and results: [docs/researchbridge/EVALUATION.md](docs/researchbridge/EVALUATION.md)
+- Evaluation method, labelling rules and measured results: [docs/researchbridge/EVALUATION.md](docs/researchbridge/EVALUATION.md)
+
+## How it works
+
+```
+report (.md / .tex)  →  claims  →  run records  →  evidence  →  findings  →  report.md + report.json
+                        (what is   (which run     (file +      (verified /   (every conclusion
+                         asserted)  it belongs    position)    conflicting  cites its source)
+                                    to)                        / …)
+```
+
+A claim is a number or a statement the report makes about a run. A run is a directory that holds the artefacts of one
+training or evaluation (`metrics.json`, `predictions.jsonl`, checkpoints, logs). A finding is the verdict for one
+claim, and it always carries the location of the evidence it was based on.
+
+## Requirements
+
+- Python 3.11 or newer
+- `pypdf` — the only runtime dependency, imported lazily and only when a PDF has to be read
+- `pytest` for the test suite (development extra)
 
 ## Install
-
-Python 3.11 or newer. The only runtime dependency is `pypdf`, and it is imported lazily, only when a PDF has to be
-read.
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 ```
 
-## Usage
+This installs the package and the `researchbridge` console script. Every command below can also be run as
+`python -m researchbridge …` from the project root without installing.
+
+## Quick start
 
 ```bash
-.venv/bin/python -m researchbridge scan  <project-dir>
-.venv/bin/python -m researchbridge check <project-dir>
+# 1. What is in this directory, and which runs were recognised?
+researchbridge scan ./my-research
+
+# 2. Extract the claims, verify them, write the report
+researchbridge check ./my-research
+
+# 3. What still needs a person?
+researchbridge review ./my-research
 ```
 
-- `scan` — list the files, their parse status and the runs that were recognised.
-- `check` — extract claims, verify them, write the report. By default every `.md` at the project root is checked;
-  use `--report final_summary.md` to name reports explicitly and `--claims claims.json` to add claims.
-- `review` — list the items that need a human decision.
-- `decide` — record a decision, for example `--claim C012 --run eval_050_epoch_5 --note "the raw run"`, or
-  `--ack F150 --note "known field meaning"`. It takes effect on the next `check`.
-- `verify-report` — check whether a saved report still matches the current files (it reports staleness after files,
-  claims or decisions change).
+`scan` prints the inventory:
 
-Reports, decisions and the audit log are written to `var/researchbridge/<directory-name>-<hash>/` (override with
-`RESEARCHBRIDGE_HOME`): `report.md`, `report.json` (every tool execution and the evidence index), `decisions.json`,
-`runs.jsonl`.
+```
+2 个文件：parsed 2
+类型：markdown 1，csv 1
+0 个运行：
+报告候选：report.md
+```
+
+`check` prints the verdict counts and where the report went:
+
+```
+存在冲突 1，证据不足 0，尚未检查 0，已验证 3；需要确认 0 项
+报告：…/var/researchbridge/my-research-188933f8/report.md
+数据：…/var/researchbridge/my-research-188933f8/report.json
+```
+
+(1 conflicting, 0 insufficient evidence, 0 not checked, 3 verified; 0 items need a decision.) Open `report.md` to read
+the findings; every finding names the file, and the line, JSON pointer, cell or page the evidence came from.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `scan PROJECT` | List the files, their parse status and the runs that were recognised |
+| `check PROJECT` | Extract claims, verify them, write the report. By default every `.md` at the project root is checked |
+| `review PROJECT` | List the items that need a human decision |
+| `decide PROJECT` | Record a decision; it takes effect on the next `check` |
+| `verify-report PROJECT` | Check whether a saved report still matches the current files, claims and decisions |
+
+Useful options of `check`:
+
+| Option | Meaning |
+|---|---|
+| `--report final_summary.md` | Name the reports to check explicitly (default: every `.md` at the project root) |
+| `--claims claims.json` | Add claims that are not in the report text |
+| `--out DIR` | Write the report somewhere else than the state directory |
+| `--agent` | Ask a model to investigate the tables the rules left undecided (nothing is sent without `--allow-llm-upload`) |
+| `--agent-replay report.json` | Recompute with stored proposals and no model call, so a result can be repeated |
+
+Recording a decision:
+
+```bash
+researchbridge decide PROJECT --claim C012 --run eval_050_epoch_5 --note "the raw run"
+researchbridge decide PROJECT --ack F150 --note "known field meaning"
+```
+
+## Output
+
+Reports, decisions and the audit log are written to `var/researchbridge/<directory-name>-<hash>/` (override the base
+with `RESEARCHBRIDGE_HOME`):
+
+| File | Content |
+|---|---|
+| `report.md` | The human-readable report |
+| `report.json` | Every tool execution, the evidence index and the full machine-readable result |
+| `decisions.json` | The decisions recorded with `decide` |
+| `runs.jsonl` | The run audit log |
 
 ## Statuses
 
@@ -108,20 +182,15 @@ result files (JSON/CSV; per-sample files named by hash and files over 5 MB are s
 | Column header meaning | A small vocabulary checks split names and common metric names, and only judges when both sides hit and differ; words outside the vocabulary produce no conclusion |
 | The record itself | A record whose status says failed is not a final result; stored precision, recall and F1 are recomputed from the TP/FP/FN of the same record |
 
-**Limits.** The correspondence between columns is inferred from the numbers. For columns outside the vocabulary
-(a "style gain", say), swapping two whole columns moves the mapping with the values and is not reported; the numeric
-check also does not judge whether the object the report talks about is the right one (which reviewer a rating belongs
-to, for example). Those judgements are left to the Phase 2 agent.
-
-## Model investigation (Phase 2, off by default)
+## Optional model-assisted investigation
 
 ```bash
-.venv/bin/python -m researchbridge check PROJECT --agent
+researchbridge check PROJECT --agent
 ```
 
 Without the confirmation flag the command only lists what would be sent and exits; nothing is sent. After
-confirmation add `--allow-llm-upload`. The model reads the `NVIDIA_*` settings from `.env`, and usage is recorded in
-`var/researchbridge/llm_ledger.jsonl`.
+confirmation add `--allow-llm-upload`. The model reads the `NVIDIA_*` settings from `.env` (see `.env.example`), and
+usage is recorded in `var/researchbridge/llm_ledger.jsonl`.
 
 The model only proposes correspondences (which file, which path, which key each row and column maps to); it never
 draws a conclusion. The code reads the values, compares them and decides the status:
@@ -151,7 +220,7 @@ so the result is repeatable.
 ## Mutation testing
 
 ```bash
-.venv/bin/python -m researchbridge.mutation PROJECT --json out.json
+python -m researchbridge.mutation PROJECT --json out.json
 ```
 
 Errors are injected in memory into cells that were verified (last-digit change, +10%, copying another row, digit
@@ -164,11 +233,13 @@ what the case-set evaluation is for.
 ## Case-set evaluation
 
 ```bash
-.venv/bin/python -m researchbridge.evaluate
+python -m researchbridge.evaluate                            # the synthetic case set
+python -m researchbridge.evaluate --labels DIR --out DIR     # plus your own labelled projects
 ```
 
 Scores the system against hand-labelled cases. Method, labelling rules and results are in
-`docs/researchbridge/EVALUATION.md`.
+`docs/researchbridge/EVALUATION.md`. The labels of real projects stay outside the repository; without `--labels` the
+command runs the synthetic set that ships with the package.
 
 Status accuracy on held-out data, by version:
 
@@ -223,6 +294,15 @@ once it is fixed):
 - **0.7.14** compares integers from 100 upwards with rounding (`165` against 165.46) while integers below 100 must
   still be exactly equal. Verified 90 → 104/146.
 
+## Known limits
+
+- The correspondence between columns is inferred from the numbers. For columns outside the vocabulary (a "style
+  gain", say), swapping two whole columns moves the mapping with the values and is not reported.
+- The numeric check does not judge whether the object the report talks about is the right one (which reviewer a
+  rating belongs to, for example). Those judgements are left to the optional model-assisted investigation.
+- Recall on a project the rules were never tuned on is low by design: the tool abstains (insufficient evidence)
+  rather than guessing, and every number it does verify carries a citation that was checked.
+
 ## Modules
 
 `ingest.py` reading and hashing · `resolve.py` run discovery and identity · `claims.py` claim extraction ·
@@ -233,10 +313,10 @@ command line · `model.py` data objects.
 
 ## Tests
 
-Synthetic data; the numbers are made up and say nothing about real experiments.
+258 unit tests, all passing. Synthetic data; the numbers are made up and say nothing about real experiments.
 
 ```bash
-.venv/bin/python -m pytest researchbridge/tests -q
+.venv/bin/python -m pytest -q
 ```
 
 ## Repository layout
