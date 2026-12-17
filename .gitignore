@@ -1,21 +1,27 @@
-# runtime state (database, stored uploads, exports)
+# Local state: reports, decisions, audit logs, private evaluation labels.
 var/
 
-# secrets
+# Secrets. Only .env.example is tracked.
 .env
 .env.local
 
-# python
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
+venv/
 .pytest_cache/
-
-# node
-node_modules/
+*.egg-info/
+build/
 dist/
+.tmp/
 
-# local experiment runs (commit a curated copy when publishing results)
-experiments/results/
-
+# Editors and OS
 .DS_Store
+Thumbs.db
+.idea/
+.vscode/
+.fieldnotes/
+
+# WorkBuddy project data (not part of the repository).
+.workbuddy/
